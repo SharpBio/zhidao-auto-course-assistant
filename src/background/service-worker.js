@@ -1,0 +1,890 @@
+import { getSettings } from "./settings.js";
+import {
+  handleCandidate,
+  isBusy,
+  cleanup,
+  resetPointer,
+  isPausedTab,
+  setPausedTab,
+  getPauseReason,
+  getPointer,
+} from "./orchestrator.js";
+import { addLog, getLogs, clearLogs } from "./log.js";
+import { scanTab, ensureContent, sendToTab } from "./content-client.js";
+import { detach, forget, attach, isAttached, send } from "./cdp.js";
+import { testConnection } from "./llm.js";
+import { sleep } from "../shared/util.js";
+import {
+  matchTarget,
+  normalizePattern,
+  originPatternOf,
+  patternFromUrl,
+  schemeVariants,
+} from "../shared/targets.js";
+
+const CONTENT_SCRIPT_ID = "tq-content";
+const NEXT_TTL_MS = 2 * 60 * 1000;
+const nextHandled = new Map(); // tabId -> { key, at }
+
+/** 工具栏状态：关闭时显示「关」，开启时不加全局角标（避免覆盖单页暂停的 !） */
+let actionStateQueue = Promise.resolve();
+
+function updateActionState() {
+  const run = actionStateQueue.then(async () => {
+    try {
+      const s = await getSettings();
+      await chrome.action.setBadgeBackgroundColor({
+        color: s.enabled ? "#0f766e" : "#64748b",
+      });
+      await chrome.action.setBadgeText({ text: s.enabled ? "" : "关" });
+      await chrome.action.setTitle({
+        title: s.enabled
+          ? "弹题自动答题：已开启（后台运行）"
+          : "弹题自动答题：已关闭",
+      });
+    } catch {
+      // ignore
+    }
+  });
+  actionStateQueue = run.catch(() => {});
+  return run;
+}
+
+async function setupAlarm(force = false) {
+  try {
+    const settings = await getSettings();
+    const minutes = Math.max(
+      1,
+      Math.round((settings.scanIntervalSec || 120) / 60)
+    );
+    const existing = await chrome.alarms.get("scan");
+    if (
+      !force &&
+      settings.enabled &&
+      existing &&
+      Math.round(existing.periodInMinutes) === minutes
+    ) {
+      return; // SW 每次唤醒都调 setupAlarm，这里避免把 2 分钟计时器反复重置
+    }
+    await chrome.alarms.clear("scan");
+    if (settings.enabled) {
+      chrome.alarms.create("scan", { periodInMinutes: minutes });
+    }
+  } catch (e) {
+    console.warn("[tq] setupAlarm failed", e);
+  }
+}
+
+/** 只保留已经拿到 host 权限的目标规则（*:// 拆成 http/https 分别判断） */
+async function grantedPatterns(patterns) {
+  const out = [];
+  for (const raw of Array.isArray(patterns) ? patterns : []) {
+    for (const p of schemeVariants(raw)) {
+      const origin = originPatternOf(p);
+      if (!origin) continue;
+      try {
+        let ok = await chrome.permissions.contains({ origins: [origin] });
+        if (!ok) ok = await chrome.permissions.contains({ origins: [p] });
+        if (ok && !out.includes(p)) out.push(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 根据设置动态注册内容脚本。
+ * Chrome 的 content_scripts 是静态清单，无法在设置页改；
+ * 这里用 scripting.registerContentScripts 让目标页面可自定义。
+ */
+async function doSyncContentScripts() {
+  const settings = await getSettings();
+  const granted = await grantedPatterns(settings.targetPatterns);
+
+  let existing = [];
+  try {
+    existing = await chrome.scripting.getRegisteredContentScripts({
+      ids: [CONTENT_SCRIPT_ID],
+    });
+  } catch {
+    existing = [];
+  }
+
+  if (!granted.length) {
+    if (existing.length) {
+      try {
+        await chrome.scripting.unregisterContentScripts({
+          ids: [CONTENT_SCRIPT_ID],
+        });
+      } catch {
+        // ignore
+      }
+    }
+    return { granted: [], registered: false };
+  }
+
+  const script = {
+    id: CONTENT_SCRIPT_ID,
+    matches: granted,
+    js: ["src/content/content.js"],
+    runAt: "document_idle",
+    allFrames: false,
+    persistAcrossSessions: true,
+  };
+
+  try {
+    if (existing.length) {
+      await chrome.scripting.updateContentScripts([script]);
+    } else {
+      await chrome.scripting.registerContentScripts([script]);
+    }
+    return { granted, registered: true };
+  } catch (e) {
+    // 某些 Chrome 版本对 update 的字段更严格：退回 unregister + register
+    try {
+      if (existing.length) {
+        try {
+          await chrome.scripting.unregisterContentScripts({
+            ids: [CONTENT_SCRIPT_ID],
+          });
+        } catch {
+          // 注册可能已被别的路径清掉，继续 register 即可
+        }
+      }
+      await chrome.scripting.registerContentScripts([script]);
+      return { granted, registered: true };
+    } catch (e2) {
+      await addLog({
+        level: "error",
+        note: "注册内容脚本失败：" + e2.message,
+      });
+      return { granted, registered: false, error: e2.message };
+    }
+  }
+}
+
+let syncQueue = Promise.resolve();
+
+/** 串行化，避免 onInstalled / 权限变化 / 设置变化并发注册同一个 ID */
+function syncContentScripts() {
+  const run = syncQueue.then(() => doSyncContentScripts());
+  syncQueue = run.catch(() => {});
+  return run;
+}
+
+/** 给已经打开的、匹配目标规则的页面补注入 content script */
+async function injectOpenTargets() {  const settings = await getSettings();
+  const granted = await grantedPatterns(settings.targetPatterns);
+  if (!granted.length) return 0;
+
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: granted });
+  } catch {
+    return 0;
+  }
+
+  let injected = 0;
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    try {
+      if (await ensureContent(tab.id)) injected += 1;
+    } catch {
+      // ignore
+    }
+  }
+  return injected;
+}
+
+async function hasHostPermission(url) {
+  const pattern = patternFromUrl(url);
+  if (!pattern) return false;
+  try {
+    return await chrome.permissions.contains({ origins: [pattern] });
+  } catch {
+    return false;
+  }
+}
+
+/** 视频播完后，在目标页上找“下一集”按钮并走 CDP 拟人点击 */
+async function revealPlayerControls(tabId) {
+  let prep;
+  try {
+    prep = await sendToTab(tabId, { type: "PREPARE", target: "video" });
+  } catch {
+    return false;
+  }
+  if (!prep?.rect || !prep.viewport) return false;
+
+  const { rect, viewport } = prep;
+  const clampX = (x) => Math.min(Math.max(1, x), Math.max(1, viewport.w - 2));
+  const clampY = (y) => Math.min(Math.max(1, y), Math.max(1, viewport.h - 2));
+  const x = clampX(rect.x + rect.w / 2);
+  const y = clampY(rect.y + rect.h * 0.7);
+  const bx = clampX(rect.x + rect.w / 2);
+  const by = clampY(rect.y + rect.h - 24);
+
+  try {
+    await attach(tabId);
+    // 先在视频上移动，再移到控制条底部，触发“鼠标移入才显示”的播放器控件
+    await send(tabId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y,
+      button: "none",
+      buttons: 0,
+    });
+    await sleep(350);
+    await send(tabId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: bx,
+      y: by,
+      button: "none",
+      buttons: 0,
+    });
+    await sleep(300);
+    const pointer = getPointer(tabId);
+    pointer.pos = { x: bx, y: by };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function handleVideoEnded(tabId, msg) {
+  if (tabId == null) return { ok: false, retry: false, error: "没有标签页" };
+
+  const settings = await getSettings();
+  if (!settings.enabled) {
+    return { ok: false, retry: false, error: "自动答题已关闭" };
+  }
+  if (!settings.autoNext) {
+    return { ok: false, retry: false, error: "自动下一集已关闭" };
+  }
+  if (settings.dryRun) {
+    return { ok: false, retry: false, error: "演练模式，不自动下一集" };
+  }
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return { ok: false, retry: false, error: "标签页已关闭" };
+  }
+  if (!matchTarget(tab.url, settings.targetPatterns)) {
+    return { ok: false, retry: false, error: "当前页不在目标页面列表" };
+  }
+  if (!(await hasHostPermission(tab.url))) {
+    return { ok: false, retry: false, error: "当前页没有访问权限" };
+  }
+  if (await isPausedTab(tabId)) {
+    return { ok: false, retry: false, error: "本页已暂停" };
+  }
+  if (isBusy(tabId)) {
+    return { ok: false, retry: true, error: "正在处理弹题" };
+  }
+
+  // 弹题没关时不要跳集
+  let st = null;
+  try {
+    st = await scanTab(tabId);
+  } catch {
+    st = null;
+  }
+  if (st) return { ok: false, retry: true, error: "弹窗未关闭" };
+
+  const key = String(msg.videoKey || "").slice(0, 500);
+  if (!key) return { ok: false, retry: false, error: "缺少视频标识" };
+  const rec = nextHandled.get(tabId);
+  if (rec && rec.key === key && Date.now() - rec.at < NEXT_TTL_MS) {
+    return { ok: true, duplicate: true };
+  }
+
+  // 目录优先：内容脚本已经在当前项之后找到下一个未完成视频
+  if (settings.catalogAuto && msg.catalogIndex != null) {
+    let catPrep = null;
+    try {
+      catPrep = await sendToTab(tabId, {
+        type: "PREPARE",
+        target: "catalog",
+        index: msg.catalogIndex,
+        key: msg.catalogKey || "",
+      });
+    } catch {
+      catPrep = null;
+    }
+    if (catPrep?.rect && catPrep.viewport) {
+      try {
+        await attach(tabId);
+      } catch (e) {
+        return {
+          ok: false,
+          retry: true,
+          error: "目录点击调试器失败：" + e.message,
+        };
+      }
+      try {
+        await getPointer(tabId).click(tabId, catPrep.rect, catPrep.viewport, {
+          skipIdle: true,
+          center: true,
+          noOvershoot: true,
+        });
+      } catch (e) {
+        return { ok: false, retry: true, error: "目录点击失败：" + e.message };
+      }
+      nextHandled.set(tabId, { key, at: Date.now() });
+      await addLog({
+        level: "ok",
+        tabId,
+        note:
+          (msg.periodic ? "定时检查完成，按目录播放：" : "视频播完，按目录播放：") +
+          (msg.catalogKey || "") +
+          " " +
+          (catPrep.text || msg.catalogTitle || "") +
+          (catPrep.covered
+            ? `（目录项中心被 ${catPrep.hitTop || "其他元素"} 覆盖）`
+            : ""),
+      });
+      return { ok: true, viaCatalog: true };
+    }
+    // 目录项不可点击时退回原有的“下一集按钮”逻辑
+  }
+
+  let prep;
+  let hovered = false;
+  try {
+    // 先 hover 视频，让智慧树这类播放器的悬浮控制条出现
+    hovered = await revealPlayerControls(tabId);
+    prep = await sendToTab(tabId, { type: "PREPARE", target: "next" });
+  } catch {
+    return { ok: false, retry: true, error: "content script 不可达" };
+  }
+  if (!prep?.rect || !prep.viewport) {
+    return {
+      ok: false,
+      retry: true,
+      hovered,
+      buttonFound: false,
+      error: hovered
+        ? "hover 后仍未找到下一集按钮"
+        : "未找到下一集按钮（hover 未触发）",
+    };
+  }
+
+  const buttonInfo = {
+    buttonFound: true,
+    buttonText: prep.text || "",
+    fromSelector: prep.fromSelector === true,
+    covered: prep.covered === true,
+    hitTop: prep.hitTop || "",
+  };
+
+  try {
+    await attach(tabId);
+  } catch (e) {
+    return {
+      ok: false,
+      retry: true,
+      hovered,
+      ...buttonInfo,
+      error: "调试器连接失败：" + e.message,
+    };
+  }
+
+  try {
+    // 自动下一集不能先随机晃开：悬浮控制条可能在晃动时消失。
+    // 直接移动到按钮中心，缩短控制条暴露时间。
+    await getPointer(tabId).click(tabId, prep.rect, prep.viewport, {
+      skipIdle: true,
+      center: true,
+      noOvershoot: true,
+    });
+  } catch (e) {
+    return {
+      ok: false,
+      retry: true,
+      hovered,
+      ...buttonInfo,
+      error: "CDP 点击失败：" + e.message,
+    };
+  }
+
+  nextHandled.set(tabId, { key, at: Date.now() });
+  await addLog({
+    level: "ok",
+    tabId,
+    note:
+      (msg.periodic ? "定时检查完成，已点下一集" : "视频播完，已点下一集") +
+      (prep.text ? `：${prep.text}` : "") +
+      (prep.covered
+        ? `（注意：按钮中心被 ${prep.hitTop || "其他元素"} 覆盖）`
+        : ""),
+  });
+  return { ok: true };
+}
+
+async function tabIsTarget(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const settings = await getSettings();
+    return matchTarget(tab.url, settings.targetPatterns);
+  } catch {
+    return false;
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupAlarm();
+  syncContentScripts()
+    .then(() => injectOpenTargets())
+    .catch(() => {});
+  updateActionState().catch(() => {});
+  chrome.runtime.openOptionsPage?.();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupAlarm();
+  syncContentScripts()
+    .then(() => injectOpenTargets())
+    .catch(() => {});
+  updateActionState().catch(() => {});
+});
+
+setupAlarm();
+syncContentScripts().catch(() => {});
+updateActionState().catch(() => {});
+
+// 用户在 Chrome 的扩展详情里手动改站点权限时，也重新同步动态内容脚本
+chrome.permissions.onAdded.addListener(() => {
+  syncContentScripts()
+    .then(() => injectOpenTargets())
+    .catch(() => {});
+});
+
+chrome.permissions.onRemoved.addListener(() => {
+  syncContentScripts().catch(() => {});
+});
+
+// content 在弹窗打开期间用长连接保活 SW，避免 10 秒复查期间被回收
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "keepalive") return;
+  port.onMessage.addListener(() => {});
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  handleMessage(msg, sender)
+    .then((result) => sendResponse(result))
+    .catch((e) => sendResponse({ error: e?.message || String(e) }));
+  return true;
+});
+
+async function handleMessage(msg, sender) {
+  const type = msg?.type;
+
+  if (type === "DIALOG_APPEARED") {
+    const tabId = sender?.tab?.id;
+    if (tabId && msg.state) {
+      handleCandidate(tabId, msg.state).catch((e) => {
+        addLog({
+          level: "error",
+          tabId,
+          note: "处理弹题失败：" + e.message,
+        }).catch(() => {});
+      });
+    }
+    return { ok: true };
+  }
+
+  if (type === "DIALOG_CLOSED") {
+    return { ok: true };
+  }
+
+  if (type === "GET_CATALOG") {
+    const tabId = msg.tabId;
+    if (!tabId) return { error: "没有标签页" };
+    try {
+      if (!(await tabIsTarget(tabId))) {
+        return { error: "当前页不是目标页面" };
+      }
+      const ok = await ensureContent(tabId);
+      if (!ok) return { error: "content script 未注入" };
+      return await sendToTab(tabId, { type: "GET_CATALOG" });
+    } catch (e) {
+      return { error: e.message };
+    }
+  }
+
+  if (type === "VIDEO_ENDED") {
+    const tabId = sender?.tab?.id;
+    try {
+      return await handleVideoEnded(tabId, msg);
+    } catch (e) {
+      return { ok: false, retry: false, error: e.message };
+    }
+  }
+
+  if (type === "AUTO_NEXT_FAILED") {
+    const d = msg.detail || {};
+    await addLog({
+      level: "warn",
+      tabId: sender?.tab?.id,
+      note: "自动下一集失败：" + (msg.error || "未知错误"),
+      nextAttempts: d.attempts || 0,
+      nextLastError: d.lastError || "",
+      nextErrors: Array.isArray(d.errors)
+        ? d.errors.join(" | ").slice(0, 800)
+        : "",
+      nextButton: d.lastButton || "",
+      nextButtonFound: d.lastButtonFound === true,
+      nextFromSelector: d.lastFromSelector === true,
+      nextHovered: d.lastHovered === true,
+      nextCovered: d.lastCovered === true,
+      nextHitTop: d.lastHitTop || "",
+      nextSelector: d.selector || "",
+      nextDialog: d.dialogOpen === true,
+      nextUrl: String(d.url || "").slice(0, 300),
+      nextTitle: String(d.title || "").slice(0, 80),
+      nextBtn: d.nextBtn ? JSON.stringify(d.nextBtn).slice(0, 300) : "",
+      nextVideo: d.video ? JSON.stringify(d.video).slice(0, 500) : "",
+    });
+    return { ok: true };
+  }
+
+  if (type === "PROBE_NEXT") {
+    await revealPlayerControls(msg.tabId);
+    return await sendToTab(msg.tabId, { type: "PROBE_NEXT" });
+  }
+
+  if (type === "SET_ENABLED") {
+    const settings = await getSettings();
+    settings.enabled = !!msg.enabled;
+    await chrome.storage.local.set({ settings });
+    await setupAlarm(true);
+    await updateActionState();
+    if (settings.enabled) await injectOpenTargets();
+    return { ok: true, enabled: settings.enabled };
+  }
+
+  if (type === "GET_STATUS") {
+    const tabId = msg.tabId;
+    const settings = await getSettings();
+
+    let tab = null;
+    try {
+      if (tabId) tab = await chrome.tabs.get(tabId);
+    } catch {
+      tab = null;
+    }
+
+    let dialog = null;
+    try {
+      if (tabId) dialog = await scanTab(tabId);
+    } catch {
+      dialog = null;
+    }
+
+    return {
+      enabled: settings.enabled,
+      dryRun: settings.dryRun,
+      hasKey: !!settings.llm.apiKey,
+      model: settings.llm.model,
+      baseUrl: settings.llm.baseUrl,
+      targetPatterns: settings.targetPatterns,
+      autoNext: settings.autoNext,
+      isTarget: matchTarget(tab?.url, settings.targetPatterns),
+      hostGranted: await hasHostPermission(tab?.url),
+      paused: tabId ? await isPausedTab(tabId) : false,
+      pauseReason: tabId ? await getPauseReason(tabId) : "",
+      busy: tabId ? isBusy(tabId) : false,
+      dialog: dialog
+        ? {
+            found: true,
+            type: dialog.type,
+            answered: dialog.answered,
+            question: String(dialog.question || "").slice(0, 70),
+          }
+        : { found: false },
+    };
+  }
+
+  if (type === "TOGGLE_PAUSE") {
+    const tabId = msg.tabId;
+    const paused = !(await isPausedTab(tabId));
+    await setPausedTab(tabId, paused, "手动暂停");
+    if (!paused) {
+      // 恢复后立刻补扫一次（非目标页面不注入）
+      try {
+        if (!(await tabIsTarget(tabId))) return { paused };
+        await ensureContent(tabId);
+        const st = await scanTab(tabId);
+        if (st && !st.answered) handleCandidate(tabId, st).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+    return { paused };
+  }
+
+  if (type === "SCAN_NOW") {
+    const tabId = msg.tabId;
+    const isTarget = await tabIsTarget(tabId);
+    if (!msg.scanOnly && !isTarget) {
+      return {
+        found: false,
+        isTarget: false,
+        error: "当前页不在目标页面列表，先「将本页加入目标」",
+      };
+    }
+
+    const ok = await ensureContent(tabId);
+    if (!ok) return { found: false, isTarget, error: "content script 未注入" };
+    const st = await scanTab(tabId);
+
+    if (st && !st.answered && !msg.scanOnly) {
+      handleCandidate(tabId, st).catch(() => {});
+    }
+
+    return {
+      found: !!st,
+      isTarget,
+      state: st
+        ? {
+            type: st.type,
+            answered: st.answered,
+            question: String(st.question || "").slice(0, 80),
+          }
+        : null,
+    };
+  }
+
+  if (type === "LIST_TABS") {
+    const settings = await getSettings();
+    let tabs = [];
+    try {
+      tabs = await chrome.tabs.query({});
+    } catch {
+      tabs = [];
+    }
+
+    return {
+      tabs: tabs
+        .filter((t) => t.id != null && /^https?:/i.test(t.url || ""))
+        .map((t) => ({
+          id: t.id,
+          title: t.title || "",
+          url: t.url || "",
+          windowId: t.windowId,
+          active: !!t.active,
+          lastAccessed: typeof t.lastAccessed === "number" ? t.lastAccessed : 0,
+          target: matchTarget(t.url, settings.targetPatterns),
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.target) - Number(a.target) ||
+            b.lastAccessed - a.lastAccessed
+        ),
+    };
+  }
+
+  if (type === "DEBUG_STATUS") {
+    const tabId = msg.tabId;
+    const settings = await getSettings();
+
+    let tab = null;
+    try {
+      if (tabId != null) tab = await chrome.tabs.get(tabId);
+    } catch {
+      tab = null;
+    }
+
+    let content = false;
+    let state = null;
+    if (tab?.id != null) {
+      try {
+        content = !!(await sendToTab(tab.id, { type: "PING" }))?.ok;
+      } catch {
+        content = false;
+      }
+      try {
+        state = await scanTab(tab.id);
+      } catch {
+        state = null;
+      }
+    }
+
+    // 不把明文 Key 带到调试页
+    const safe = JSON.parse(JSON.stringify(settings));
+    if (safe.llm.apiKey) {
+      safe.llm.apiKey = "••••" + safe.llm.apiKey.slice(-4);
+    }
+
+    return {
+      version: chrome.runtime.getManifest().version,
+      at: new Date().toISOString(),
+      tab: tab
+        ? {
+            id: tab.id,
+            url: tab.url || "",
+            title: tab.title || "",
+            active: !!tab.active,
+            status: tab.status || "",
+          }
+        : null,
+      targetPatterns: settings.targetPatterns,
+      autoNext: settings.autoNext,
+      nextSelector: settings.nextSelector,
+      isTarget: matchTarget(tab?.url, settings.targetPatterns),
+      hostGranted: await hasHostPermission(tab?.url),
+      content,
+      debuggerAttached: tab?.id != null && isAttached(tab.id),
+      busy: tab?.id != null && isBusy(tab.id),
+      paused: tab?.id != null ? await isPausedTab(tab.id) : false,
+      pauseReason: tab?.id != null ? await getPauseReason(tab.id) : "",
+      settings: safe,
+      state,
+    };
+  }
+
+  if (type === "ADD_TARGET") {
+    const pattern = normalizePattern(msg.pattern);
+    if (!pattern) return { error: "无效的目标页面规则" };
+
+    // *:// 需要 http 和 https 都有权限，否则只注册有权限的一边
+    const variants = schemeVariants(pattern);
+    let granted = variants.length > 0;
+    for (const v of variants) {
+      const origin = originPatternOf(v);
+      let ok = false;
+      try {
+        if (origin) ok = await chrome.permissions.contains({ origins: [origin] });
+        if (!ok) ok = await chrome.permissions.contains({ origins: [v] });
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        granted = false;
+        break;
+      }
+    }
+    if (!granted) {
+      return { error: "没有该页面的访问权限，请重试并允许" };
+    }
+
+    const settings = await getSettings();
+    if (!settings.targetPatterns.includes(pattern)) {
+      settings.targetPatterns.push(pattern);
+      await chrome.storage.local.set({ settings });
+    }
+
+    await syncContentScripts();
+    if (msg.tabId != null) {
+      try {
+        await ensureContent(msg.tabId);
+      } catch {
+        // ignore
+      }
+    }
+    await injectOpenTargets();
+
+    return { ok: true, targetPatterns: settings.targetPatterns };
+  }
+
+  if (type === "ENSURE_CONTENT") {
+    const ok = await ensureContent(msg.tabId);
+    return { ok };
+  }
+
+  if (type === "ATTACH_DEBUGGER") {
+    await attach(msg.tabId);
+    return { ok: true };
+  }
+
+  if (type === "DETACH_DEBUGGER") {
+    await detach(msg.tabId);
+    return { ok: true };
+  }
+
+  if (type === "HIGHLIGHT") {
+    return await sendToTab(msg.tabId, { type: "HIGHLIGHT" });
+  }
+
+  if (type === "TEST_LLM") return testConnection();
+
+  if (type === "GET_LOGS") return { logs: await getLogs() };
+
+  if (type === "CLEAR_LOGS") {
+    await clearLogs();
+    return { ok: true };
+  }
+
+  if (type === "SETTINGS_CHANGED") {
+    await setupAlarm(true);
+    await syncContentScripts();
+    await injectOpenTargets();
+    await updateActionState();
+    return { ok: true };
+  }
+
+  return { error: "unknown message: " + type };
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  nextHandled.delete(tabId);
+  cleanup(tabId);
+  detach(tabId).catch(() => {});
+});
+
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "loading") {
+    nextHandled.delete(tabId);
+    resetPointer(tabId);
+  }
+  if (info.status === "complete") {
+    setTimeout(async () => {
+      try {
+        if (!(await tabIsTarget(tabId))) return;
+        await ensureContent(tabId);
+        const st = await scanTab(tabId);
+        if (st && !st.answered) handleCandidate(tabId, st).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }, 2500);
+  }
+});
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source?.tabId != null) forget(source.tabId);
+});
+
+// 兜底扫描：默认每 2 分钟（可在设置页改）。即时检测主要靠 content 的 MutationObserver。
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== "scan") return;
+  const settings = await getSettings();
+  if (!settings.enabled) return;
+
+  const granted = await grantedPatterns(settings.targetPatterns);
+  if (!granted.length) return;
+
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: granted });
+  } catch {
+    return;
+  }
+
+  for (const tab of tabs) {
+    if (!tab.id) continue;
+    try {
+      await ensureContent(tab.id);
+      const st = await scanTab(tab.id);
+      if (st && !isBusy(tab.id)) {
+        handleCandidate(tab.id, st).catch(() => {});
+      }
+    } catch {
+      // 忽略单个标签页的失败
+    }
+  }
+});

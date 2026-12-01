@@ -1,0 +1,19 @@
+# Build artifacts and signing material
+dist/
+*.crx
+*.pem
+*.zip
+*.key
+*.p12
+*.pfx
+
+# Local configuration and secrets
+.env
+.env.*
+*.local
+*.log
+
+# Dependencies and OS files
+node_modules/
+.DS_Store
+Thumbs.db

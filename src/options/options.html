@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>知到/知道自动刷课答题 · 设置与调试</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <h1>知到/知道自动刷课答题</h1>
+        <span class="ver" id="version">v0.0.0</span>
+      </div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="settings" type="button">设置</button>
+        <button class="tab" data-tab="debug" type="button">调试</button>
+      </nav>
+    </header>
+
+    <main>
+      <!-- ================= 设置 ================= -->
+      <section id="panel-settings" class="panel">
+        <p class="hint">
+          API 地址填 OpenAI 兼容地址，例如 <code>https://api.deepseek.com</code> 或
+          <code>https://api.openai.com/v1</code>。保存时会请求访问该域名的权限。
+          所有配置都只保存在本机浏览器里。
+        </p>
+
+        <div class="card">
+          <h2>模型</h2>
+          <label>
+            API 地址
+            <input id="baseUrl" type="text" placeholder="https://api.deepseek.com" />
+          </label>
+          <label>
+            API Key
+            <span class="keyRow">
+              <input id="apiKey" type="password" placeholder="sk-..." />
+              <button id="toggleKey" class="mini secondary" type="button">显示</button>
+            </span>
+          </label>
+          <div class="grid2">
+            <label>模型<input id="model" type="text" placeholder="deepseek-chat" /></label>
+            <label>temperature<input id="temperature" type="number" min="0" max="1.5" step="0.1" /></label>
+            <label>请求超时（秒）<input id="timeout" type="number" min="5" max="120" step="1" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>行为</h2>
+          <label class="row"><input id="enabled" type="checkbox" /> 启用自动答题</label>
+          <label class="row"><input id="dryRun" type="checkbox" /> 演练模式：只识别 + 出答案，不点击</label>
+          <label class="row"><input id="autoCorrect" type="checkbox" /> 答错后自动改选（页面已显示正确答案时）</label>
+          <label class="row"><input id="autoResumeVideo" type="checkbox" /> 自动恢复视频播放（弹窗关闭后）</label>
+          <label class="row"><input id="autoNext" type="checkbox" /> 视频播完后自动下一集</label>
+          <label>
+            下一集按钮选择器（可选）
+            <input
+              id="nextSelector"
+              type="text"
+              spellcheck="false"
+              placeholder='.next-btn, a[title*="下一"]'
+            />
+          </label>
+          <label class="row"><input id="catalogAuto" type="checkbox" /> 按目录优先选择最前面的未完成视频</label>
+          <label>
+            目录视频行选择器（可选）
+            <input
+              id="catalogSelector"
+              type="text"
+              spellcheck="false"
+              placeholder='li.video, [class*="lesson"]'
+            />
+          </label>
+          <p class="hint">
+            默认按“视频行 + 时长 + 完成/进度类名”识别目录，不依赖标题文字；
+            不同站点结构特殊时可填目录视频行的 CSS 选择器。识别到目录后，
+            视频结束会跳过刚看完的当前项，从目录最前面选择第一个未完成视频。
+          </p>
+          <p class="hint">
+            留空时自动查找文本或类名里带「下一集 / 下一节 / 下一课 / next」的按钮；
+            站点结构特殊时填 CSS 选择器。只在目标页面生效，并受顶部总开关控制。
+          </p>
+          <p class="hint">
+            这个开关和 Popup 顶部的「自动答题」是同一个全局开关；关闭弹窗或设置页不会停止后台，
+            关闭开关后才会停止处理新弹题。
+          </p>
+          <div class="grid2">
+            <label>判题后复查等待（秒）<input id="verify" type="number" min="1" max="60" /></label>
+            <label>兜底扫描间隔（秒）<input id="scan" type="number" min="60" max="1800" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>目标页面</h2>
+          <p class="hint">
+            每行一个匹配规则，默认是 <code>https://studyvideoh5.zhihuishu.com/*</code>。支持
+            <code>https://example.com/*</code>、<code>*://*.example.com/*</code>、
+            <code>http://192.168.1.5/*</code>；没有写 scheme 时按 http + https 处理。
+            端口不参与匹配（同一域名的所有端口都算）。留空表示不在任何页面运行。
+            也可以直接打开课程页，点扩展图标 →「将本页设为目标」。
+          </p>
+          <textarea
+            id="targets"
+            rows="5"
+            spellcheck="false"
+            placeholder="https://studyvideoh5.zhihuishu.com/*&#10;https://example.com/*"
+          ></textarea>
+          <div class="actions">
+            <button id="resetTargets" class="secondary" type="button">恢复默认</button>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="save" type="button">保存设置</button>
+          <button id="test" class="secondary" type="button">测试连接</button>
+          <button id="openMock" class="secondary" type="button">打开 Mock 测试页</button>
+          <button id="toDebug" class="secondary" type="button">打开调试面板</button>
+        </div>
+        <p id="msg" class="msg"></p>
+      </section>
+
+      <!-- ================= 调试 ================= -->
+      <section id="panel-debug" class="panel" hidden>
+        <p class="hint">
+          调试验证用：只读展示当前状态，扫描不会触发答题。目标页面在设置页编辑，
+          也可以在这里选中任意网页后点「将选中页加入目标」。调试器与 DevTools 互斥，
+          连接后顶部会出现调试提示条。
+        </p>
+
+        <div class="card">
+          <div class="cardHead">
+            <h2>页面</h2>
+            <select id="debugTab" title="选择要调试的网页"></select>
+          </div>
+
+          <div class="actions">
+            <button id="refreshDebug" type="button">刷新</button>
+            <button id="addTargetDebug" class="secondary" type="button" disabled>将选中页加入目标</button>
+            <button id="scanDebug" class="secondary" type="button">只扫描（不答题）</button>
+            <button id="answerDebug" class="secondary" type="button">立即作答（会点击）</button>
+            <button id="pauseDebug" class="secondary" type="button">暂停 / 恢复本页</button>
+            <button id="injectDebug" class="secondary" type="button">注入内容脚本</button>
+            <button id="probeNext" class="secondary" type="button">探测下一集按钮</button>
+            <button id="attachDebug" class="secondary" type="button">连接调试器</button>
+            <button id="detachDebug" class="secondary" type="button">断开调试器</button>
+            <button id="highlightDebug" class="secondary" type="button">高亮弹窗 3 秒</button>
+            <button id="copyDebug" class="secondary" type="button">复制状态 JSON</button>
+          </div>
+          <p id="debugMsg" class="msg"></p>
+
+          <div id="debugSummary" class="debugGrid"></div>
+          <pre id="debugState" class="debugState">（等待刷新）</pre>
+        </div>
+
+        <div class="card">
+          <div class="logHead">
+            <h2>最近记录</h2>
+            <button id="clearLogs" class="secondary" type="button">清空</button>
+          </div>
+          <pre id="logs" class="logs">（暂无记录）</pre>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

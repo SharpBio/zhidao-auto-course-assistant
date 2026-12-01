@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>弹题 Mock 测试页</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #0f172a;
+        color: #e2e8f0;
+        font: 14px/1.6 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+        padding: 16px 24px;
+        border-bottom: 1px solid #1e293b;
+        background: #111c33;
+      }
+      .bar strong { font-size: 15px; }
+      .bar span { color: #94a3b8; font-size: 12px; }
+      .bar button {
+        padding: 8px 14px;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        background: #1e293b;
+        color: #e2e8f0;
+        font: inherit;
+        cursor: pointer;
+      }
+      .bar button:hover { border-color: #38bdf8; }
+      .stage {
+        max-width: 900px;
+        margin: 40px auto;
+        padding: 28px;
+        border: 1px dashed #334155;
+        border-radius: 12px;
+        color: #64748b;
+        text-align: center;
+      }
+      .stage video {
+        width: 100%;
+        max-width: 640px;
+        aspect-ratio: 16 / 9;
+        background: #000;
+        border: 1px solid #334155;
+        border-radius: 8px;
+      }
+      .stage .episode {
+        margin: 12px 0;
+        color: #cbd5e1;
+      }
+      .stage .episode b {
+        color: #7dd3fc;
+      }
+      .stage .row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 10px;
+      }
+      .stage .row button {
+        padding: 8px 14px;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        background: #1e293b;
+        color: #e2e8f0;
+        font: inherit;
+        cursor: pointer;
+      }
+      .stage .row button.next-btn {
+        border-color: #0ea5e9;
+        color: #7dd3fc;
+      }
+
+      .overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        overflow: auto;
+        background: rgba(0, 0, 0, 0.55);
+      }
+      .overlay.hidden { display: none; }
+
+      .el-dialog {
+        width: 640px;
+        max-width: 92vw;
+        margin-top: 15vh;
+        background: #fff;
+        color: #303133;
+        border-radius: 6px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+        font-size: 14px;
+      }
+      .el-dialog__header {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        padding: 20px 20px 12px;
+        border-bottom: 1px solid #ebeef5;
+      }
+      .el-dialog__header h4 { margin: 0 0 6px; font-size: 18px; }
+      .el-dialog__header p { margin: 0; color: #909399; font-size: 12px; }
+      .el-dialog__headerbtn {
+        border: 0;
+        background: none;
+        color: #909399;
+        font-size: 22px;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .el-dialog__body { padding: 18px 20px; }
+      .topic-title { margin: 0 0 14px; font-size: 15px; line-height: 1.7; }
+      .title-tit { color: #409eff; font-weight: 600; }
+      .topic-list { list-style: none; margin: 0; padding: 0; }
+      .topic-item {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 10px;
+        padding: 10px 12px;
+        border: 1px solid #dcdfe6;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .topic-item:hover { border-color: #409eff; }
+      .topic-option svg { width: 18px; height: 18px; vertical-align: middle; }
+      .icon-svg { color: #c0c4cc; }
+      .topic-option { color: #c0c4cc; display: flex; align-items: center; }
+      .topic-option-item { color: #606266; }
+      .item-topic { flex: 1; }
+      .item-topic.active { color: #409eff; font-weight: 600; }
+      .topic-option-item.active { color: #409eff; }
+      .right { color: #67c23a; font-weight: 600; }
+      .wrong { color: #f56c6c; font-weight: 600; }
+      .answer { margin: 14px 0 0; color: #606266; }
+      .el-dialog__footer { padding: 8px 20px 18px; text-align: right; }
+      .dialog-footer .btn {
+        display: inline-block;
+        padding: 8px 20px;
+        background: #409eff;
+        color: #fff;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <strong>弹题 Mock</strong>
+      <button id="openJudge">弹判断题</button>
+      <button id="openSingle">弹单选题</button>
+      <button id="openMulti">弹多选题</button>
+      <span>本页仅用于测试扩展，不连真实课程</span>
+    </div>
+
+    <div class="stage">
+      <video id="mockVideo" playsinline></video>
+      <div class="episode">当前：<b id="episodeLabel">第 1 集</b></div>
+      <div class="row">
+        <button id="simulateEnded" type="button">模拟视频播完</button>
+        <button id="nextBtn" class="next-btn" type="button">下一集</button>
+        <button id="resetNext" type="button">重置测试视频</button>
+      </div>
+      <p>点「模拟视频播完」，扩展应识别到视频结束并自动点击「下一集」；当前集数会 +1。</p>
+    </div>
+
+    <svg style="position: absolute; width: 0; height: 0" aria-hidden="true">
+      <symbol id="iconxuan" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" />
+      </symbol>
+      <symbol id="iconxuanzhong" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" />
+        <circle cx="12" cy="12" r="4" fill="currentColor" />
+      </symbol>
+    </svg>
+
+    <div id="overlay" class="overlay hidden">
+      <div class="el-dialog" role="dialog" aria-modal="true" aria-label="弹题测验">
+        <div class="el-dialog__header">
+          <div>
+            <h4>弹题测验</h4>
+            <p>弹题是为了帮助同学们巩固知识点，不会影响到大家作业和考试的成绩。</p>
+          </div>
+          <button type="button" aria-label="Close" class="el-dialog__headerbtn">×</button>
+        </div>
+        <div class="el-dialog__body">
+          <div class="topic">
+            <p class="topic-title">
+              <span class="title-tit" id="typeLabel"></span><span id="questionText"></span>
+            </p>
+            <ul class="topic-list" id="optionList"></ul>
+            <div id="answerBox" class="hidden">
+              <p class="answer">正确答案：<span id="answerText"></span></p>
+            </div>
+          </div>
+        </div>
+        <div class="el-dialog__footer">
+          <span class="dialog-footer"><div class="btn" id="closeBtn">关闭</div></span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const QUESTIONS = [
+        {
+          type: "judge",
+          label: "【判断题】",
+          q: "“知己知彼，百战百胜”这句话出自《孙子兵法》。",
+          options: [["A", "对"], ["B", "错"]],
+          answer: ["B"],
+        },
+        {
+          type: "single",
+          label: "【单选题】",
+          q: "HTTP 状态码 404 表示？",
+          options: [
+            ["A", "服务器内部错误"],
+            ["B", "未找到资源"],
+            ["C", "永久重定向"],
+            ["D", "请求超时"],
+          ],
+          answer: ["B"],
+        },
+        {
+          type: "multi",
+          label: "【多选题】",
+          q: "以下哪些属于 HTTP 请求方法？",
+          options: [
+            ["A", "GET"],
+            ["B", "POST"],
+            ["C", "PUT"],
+            ["D", "DELETE"],
+          ],
+          answer: ["A", "B", "C"],
+        },
+      ];
+
+      const $ = (id) => document.getElementById(id);
+      const overlay = $("overlay");
+      let cur = null;
+      let selected = new Set();
+      let revealed = false;
+
+      function openDialog(index) {
+        cur = QUESTIONS[index % QUESTIONS.length];
+        selected = new Set();
+        revealed = false;
+
+        $("typeLabel").textContent = cur.label;
+        $("questionText").textContent = cur.q;
+        $("answerBox").classList.add("hidden");
+        $("answerText").textContent = "";
+        document.getElementById("statusMark")?.remove();
+
+        const list = $("optionList");
+        list.innerHTML = "";
+        for (const [letter, text] of cur.options) {
+          const li = document.createElement("li");
+          li.className = "topic-item";
+          li.dataset.letter = letter;
+          li.innerHTML =
+            '<div><svg class="icon topic-option" aria-hidden="true"><use href="#iconxuan"></use></svg></div>' +
+            '<span class="topic-option-item">' + letter + ".</span>" +
+            '<div class="item-topic">' + text + "</div>";
+          li.addEventListener("click", () => onPick(letter));
+          list.appendChild(li);
+        }
+
+        overlay.classList.remove("hidden");
+      }
+
+      function onPick(letter) {
+        if (!cur) return;
+
+        if (cur.type === "multi") {
+          if (selected.has(letter)) selected.delete(letter);
+          else selected.add(letter);
+        } else {
+          selected = new Set([letter]);
+        }
+
+        updateSelection();
+
+        if (cur.type === "multi") {
+          if (selected.size === cur.answer.length) revealed = true;
+        } else {
+          revealed = true;
+        }
+
+        updateAnswer();
+      }
+
+      function updateSelection() {
+        for (const li of document.querySelectorAll("#optionList .topic-item")) {
+          const on = selected.has(li.dataset.letter);
+          li.querySelector("use").setAttribute(
+            "href",
+            on ? "#iconxuanzhong" : "#iconxuan"
+          );
+          li.querySelector(".topic-option-item").classList.toggle("active", on);
+          li.querySelector(".item-topic").classList.toggle("active", on);
+        }
+      }
+
+      function updateAnswer() {
+        const box = $("answerBox");
+        let status = document.getElementById("statusMark");
+        if (!revealed) {
+          box.classList.add("hidden");
+          status?.remove();
+          return;
+        }
+
+        box.classList.remove("hidden");
+        $("answerText").textContent = cur.answer.join("");
+
+        if (!status) {
+          status = document.createElement("span");
+          status.id = "statusMark";
+          $("typeLabel").after(status);
+        }
+
+        const ok =
+          selected.size === cur.answer.length &&
+          cur.answer.every((l) => selected.has(l));
+        status.className = ok ? "right" : "wrong";
+        status.textContent = ok ? " 正确 " : " 错误 ";
+      }
+
+      function closeDialog() {
+        overlay.classList.add("hidden");
+        cur = null;
+        selected = new Set();
+        revealed = false;
+      }
+
+      $("openJudge").addEventListener("click", () => openDialog(0));
+      $("openSingle").addEventListener("click", () => openDialog(1));
+      $("openMulti").addEventListener("click", () => openDialog(2));
+      $("closeBtn").addEventListener("click", closeDialog);
+      document
+        .querySelector(".el-dialog__headerbtn")
+        .addEventListener("click", closeDialog);
+
+      // ---- 自动下一集测试 ----
+      let episode = 1;
+      $("nextBtn").addEventListener("click", () => {
+        episode += 1;
+        $("episodeLabel").textContent = `第 ${episode} 集`;
+      });
+      $("simulateEnded").addEventListener("click", () => {
+        // 内容脚本监听 video 的 ended 事件；这里不需要真实视频文件。
+        // 先发 play 让它被记为“当前播放的主视频”，再发 ended。
+        const video = $("mockVideo");
+        video.dispatchEvent(new Event("play"));
+        video.dispatchEvent(new Event("ended"));
+      });
+      $("resetNext").addEventListener("click", () => {
+        const old = $("mockVideo");
+        const next = old.cloneNode(false);
+        old.replaceWith(next);
+        $("episodeLabel").textContent = "第 1 集";
+      });
+    </script>
+  </body>
+</html>

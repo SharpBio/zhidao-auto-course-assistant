@@ -1,0 +1,11 @@
+{
+  "name": "zhidao-auto-course-assistant",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "知到/知道自动刷课答题浏览器插件：Chrome MV3 extension for course quiz assistance with human-like CDP mouse.",
+  "scripts": {
+    "check": "node --check src/background/service-worker.js && node --check src/content/content.js",
+    "test": "node test/targets.test.mjs && node test/letters.test.mjs && node test/mouse.test.mjs"
+  }
+}

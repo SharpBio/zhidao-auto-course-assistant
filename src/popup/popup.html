@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>知到/知道自动刷课答题</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <h1>知到/知道自动刷课答题</h1>
+    <label class="switchRow">
+      <span class="switchText">
+        <b>自动答题</b>
+        <small id="enabledHint">后台运行中 · 关闭弹窗/设置页不影响</small>
+      </span>
+      <span class="switch">
+        <input id="enabled" type="checkbox" role="switch" aria-label="自动答题开关" />
+        <span class="slider"></span>
+      </span>
+    </label>
+    <div id="status" class="status">读取中…</div>
+    <div id="meta" class="meta"></div>
+
+    <details id="catalogDetails" open>
+      <summary>目录进度 <span id="catalogSummary"></span></summary>
+      <div id="catalogList" class="catalogList">读取中…</div>
+    </details>
+
+    <div class="actions">
+      <button id="scan">立即扫描本页</button>
+      <button id="pause" class="danger">暂停本页</button>
+    </div>
+    <button id="allow" class="allow" type="button" hidden>＋ 将本页设为目标</button>
+    <p id="msg" class="msg"></p>
+
+    <details open>
+      <summary>最近记录</summary>
+      <pre id="logs">（暂无）</pre>
+    </details>
+
+    <div class="footerLinks">
+      <button id="options" class="link">打开扩展设置</button>
+      <button id="debug" class="link">打开调试面板</button>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

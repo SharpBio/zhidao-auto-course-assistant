@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "知到/知道自动刷课答题浏览器插件",
+  "short_name": "知到助手",
+  "version": "1.0.0",
+  "description": "知到/知道自动刷课答题浏览器插件：识别课程弹题，LLM 排序作答，CDP 拟人点击，10 秒复查并纠正；支持目录进度、目录优先自动播放和自动下一集。",
+  "minimum_chrome_version": "116",
+  "icons": {
+    "16": "src/icons/icon16.png",
+    "48": "src/icons/icon48.png",
+    "128": "src/icons/icon128.png"
+  },
+  "permissions": ["debugger", "storage", "alarms", "tabs", "scripting"],
+  "host_permissions": [
+    "https://studyvideoh5.zhihuishu.com/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://localhost/*",
+    "https://127.0.0.1/*"
+  ],
+  "optional_host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "src/background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "弹题自动答题",
+    "default_icon": {
+      "16": "src/icons/icon16.png",
+      "48": "src/icons/icon48.png",
+      "128": "src/icons/icon128.png"
+    },
+    "default_popup": "src/popup/popup.html"
+  },
+  "options_ui": {
+    "page": "src/options/options.html",
+    "open_in_tab": true
+  }
+}
