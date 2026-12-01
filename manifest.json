@@ -24,7 +24,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "弹题自动答题",
+    "default_title": "知到/知道自动刷课答题",
     "default_icon": {
       "16": "src/icons/icon16.png",
       "48": "src/icons/icon48.png",
