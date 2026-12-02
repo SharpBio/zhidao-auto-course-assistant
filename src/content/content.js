@@ -13,6 +13,10 @@
   let nextSelector = "";
   let catalogAuto = true;
   let catalogSelector = "";
+  let captchaAuto = true;
+  let captchaActive = false;
+  let captchaSent = false;
+  let captchaBusy = false;
 
   function applySettings(settings) {
     const prevSelector = nextSelector;
@@ -22,6 +26,16 @@
     nextSelector = String(settings?.nextSelector || "").trim();
     catalogAuto = !settings || settings.catalogAuto !== false;
     catalogSelector = String(settings?.catalogSelector || "").trim();
+    captchaAuto = !settings || settings.captchaAuto !== false;
+    if ((!captchaAuto || !engineEnabled) && captchaActive) {
+      captchaActive = false;
+      captchaSent = false;
+      resumeAfterCaptcha();
+    }
+    if (!captchaAuto) {
+      captchaActive = false;
+      captchaSent = false;
+    }
     // 改了选择器后，之前“没找到按钮”的放弃状态应该重置，允许重新尝试
     if (prevSelector !== nextSelector) {
       nextHandled = new WeakSet();
@@ -394,6 +408,7 @@
 
   function onVideoEnded(video) {
     if (!video || nextHandled.has(video)) return;
+    if (captchaActive) return;
     if (!engineEnabled || !autoNext) return;
     if (video !== mainVideo()) {
       nextHandled.add(video);
@@ -466,6 +481,7 @@
 
   async function attemptAutoNext(video) {
     if (!video || nextHandled.has(video)) return;
+    if (captchaActive) return;
     if (!engineEnabled || !autoNext) return;
 
     if (findDialog()) {
@@ -800,6 +816,184 @@
     return null;
   }
 
+  // ---------- 网易易盾点选验证码 ----------
+  let captchaCooldownUntil = 0;
+
+  function yidunModal() {
+    const modals = [...document.querySelectorAll(".yidun_modal")];
+    return modals.find((el) => visible(el)) || null;
+  }
+
+  function yidunState() {
+    const modal = yidunModal();
+    if (!modal) return { found: false, viewport: vp() };
+    const promptEl = modal.querySelector(".yidun-tips__text");
+    const prompt = (promptEl?.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+    const tiles = [...modal.querySelectorAll(".yidun_inference")]
+      .map((el) => rectOf(el))
+      .filter(Boolean)
+      .map((rect, i) => ({ index: i + 1, rect }));
+    const modalRect = rectOf(modal);
+    if (!prompt || !modalRect || tiles.length < 2) {
+      return { found: false, viewport: vp() };
+    }
+    return {
+      found: true,
+      prompt,
+      modal: modalRect,
+      tiles,
+      refresh: rectOf(modal.querySelector(".yidun_refresh")),
+      viewport: vp(),
+      signature: `${prompt}|${tiles
+        .map((t) => `${t.index}:${Math.round(t.rect.x)},${Math.round(t.rect.y)}`)
+        .join("|")}`,
+      at: Date.now(),
+    };
+  }
+
+  function pauseForCaptcha() {
+    const video = mainVideo();
+    if (video && !video.paused) {
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function resumeAfterCaptcha() {
+    if (!autoResume || findDialog()) return;
+    const video = mainVideo();
+    if (!video || video.ended) return;
+    try {
+      const p = video.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+
+  async function annotateYidun(msg) {
+    if (!msg?.image || !msg.modal || !Array.isArray(msg.tiles)) return null;
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = img.naturalWidth / Math.max(1, msg.viewport?.w || img.naturalWidth);
+          const m = msg.modal;
+          const sx = Math.max(0, Math.round(m.x * scale));
+          const sy = Math.max(0, Math.round(m.y * scale));
+          const sw = Math.max(1, Math.round(m.w * scale));
+          const sh = Math.max(1, Math.round(m.h * scale));
+          const cw = Math.min(sw, img.naturalWidth - sx);
+          const ch = Math.min(sh, img.naturalHeight - sy);
+          if (cw < 2 || ch < 2) {
+            resolve(null);
+            return;
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, sx, sy, cw, ch, 0, 0, cw, ch);
+
+          const badge = Math.max(18, Math.round(cw / 18));
+          const line = Math.max(2, Math.round(cw / 220));
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.font = `bold ${badge}px sans-serif`;
+          for (const tile of msg.tiles) {
+            if (!tile?.rect) continue;
+            const x = (tile.rect.x - m.x) * scale;
+            const y = (tile.rect.y - m.y) * scale;
+            const w = tile.rect.w * scale;
+            const h = tile.rect.h * scale;
+            ctx.strokeStyle = "rgba(255, 32, 32, 0.95)";
+            ctx.lineWidth = line;
+            ctx.strokeRect(
+              Math.max(line / 2, x),
+              Math.max(line / 2, y),
+              Math.max(2, Math.min(w, cw - x)),
+              Math.max(2, Math.min(h, ch - y))
+            );
+            const bx = Math.max(badge / 2 + 2, x + badge / 2 + 3);
+            const by = Math.max(badge / 2 + 2, y + badge / 2 + 3);
+            ctx.beginPath();
+            ctx.arc(bx, by, badge / 2, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(230, 20, 20, 0.95)";
+            ctx.fill();
+            ctx.fillStyle = "#fff";
+            ctx.fillText(String(tile.index), bx, by + 1);
+          }
+          resolve({
+            image: canvas.toDataURL("image/jpeg", 0.9),
+            width: cw,
+            height: ch,
+          });
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = msg.image;
+    });
+  }
+
+  async function checkYidun() {
+    if (!captchaAuto || !engineEnabled || captchaBusy) return;
+    const st = yidunState();
+    if (!st.found) {
+      if (captchaActive) {
+        captchaActive = false;
+        captchaSent = false;
+        captchaCooldownUntil = 0;
+        resumeAfterCaptcha();
+      }
+      return;
+    }
+    if (captchaActive || Date.now() < captchaCooldownUntil) return;
+
+    captchaActive = true;
+    captchaSent = true;
+    pauseForCaptcha();
+    captchaBusy = true;
+    try {
+      const res = await requestBg({ type: "YIDUN_FOUND", ...st });
+      if (!res?.ok) {
+        captchaActive = false;
+        captchaSent = false;
+        captchaCooldownUntil = Date.now() + 15000;
+      }
+    } catch {
+      // 后台会发 YIDUN_DONE；失败则冷却后允许重试
+      captchaActive = false;
+      captchaSent = false;
+      captchaCooldownUntil = Date.now() + 15000;
+    } finally {
+      captchaBusy = false;
+    }
+  }
+
+  function finishYidun(msg) {
+    captchaActive = false;
+    captchaSent = false;
+    if (msg?.ok) {
+      captchaCooldownUntil = Date.now() + 5000;
+      resumeAfterCaptcha();
+    } else {
+      // 避免失败后每一轮都重复发请求/截图
+      captchaCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+  }
+
   const PERIODIC_CHECK_MS = 10 * 60 * 1000;
   let periodicInFlight = false;
 
@@ -811,6 +1005,7 @@
    */
   async function periodicCompletenessCheck() {
     if (!engineEnabled || !autoNext || periodicInFlight) return;
+    if (captchaActive) return;
     if (findDialog()) return;
 
     const video = mainVideo();
@@ -1170,6 +1365,7 @@
   }
 
   function check() {
+    if (captchaActive) return;
     const state = scan();
     if (state) {
       startKeepalive();
@@ -1241,6 +1437,28 @@
       } catch (e) {
         sendResponse({ ok: false, error: e.message });
       }
+      return;
+    }
+
+    if (msg.type === "YIDUN_SCAN") {
+      try {
+        sendResponse({ ok: true, state: yidunState() });
+      } catch (e) {
+        sendResponse({ ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (msg.type === "YIDUN_ANNOTATE") {
+      annotateYidun(msg)
+        .then((out) => sendResponse(out || { image: "" }))
+        .catch(() => sendResponse({ image: "" }));
+      return true;
+    }
+
+    if (msg.type === "YIDUN_DONE") {
+      finishYidun(msg);
+      sendResponse({ ok: true });
       return;
     }
 
@@ -1434,6 +1652,7 @@
   watchVideos();
   setInterval(() => {
     watchVideos();
+    checkYidun();
     const video = mainVideo();
     if (
       video &&
@@ -1451,6 +1670,7 @@
 
   setInterval(() => {
     if (!autoResume) return;
+    if (captchaActive) return;
     if (findDialog()) return; // 弹窗期间不抢播放
     const video = mainVideo();
     if (!video || video.ended) return;

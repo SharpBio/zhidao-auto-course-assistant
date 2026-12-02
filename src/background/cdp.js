@@ -69,3 +69,19 @@ export function send(tabId, method, params) {
     });
   });
 }
+
+export async function captureScreenshot(tabId) {
+  try {
+    await send(tabId, "Page.enable");
+  } catch {
+    // 部分页面不响应 Page.enable，但截图命令仍可能可用
+  }
+  const result = await send(tabId, "Page.captureScreenshot", {
+    format: "jpeg",
+    quality: 88,
+    fromSurface: true,
+    captureBeyondViewport: false,
+  });
+  if (!result?.data) throw new Error("截图失败：没有返回图片数据");
+  return "data:image/jpeg;base64," + result.data;
+}

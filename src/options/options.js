@@ -18,6 +18,7 @@ const DEFAULTS = {
   nextSelector: "",
   catalogAuto: true,
   catalogSelector: "",
+  captchaAuto: true,
   verifyDelayMs: 10000,
   scanIntervalSec: 120,
   targetPatterns: DEFAULT_TARGETS.slice(),
@@ -126,6 +127,7 @@ function collect() {
     nextSelector: $("nextSelector").value.trim(),
     catalogAuto: $("catalogAuto").checked,
     catalogSelector: $("catalogSelector").value.trim(),
+    captchaAuto: $("captchaAuto").checked,
     verifyDelayMs: Math.round(verifySec * 1000),
     scanIntervalSec: Math.round(scanSec),
     targetPatterns,
@@ -188,6 +190,7 @@ async function save(showMessage = true) {
     nextSelector: patch.nextSelector,
     catalogAuto: patch.catalogAuto,
     catalogSelector: patch.catalogSelector,
+    captchaAuto: patch.captchaAuto,
     verifyDelayMs: patch.verifyDelayMs,
     scanIntervalSec: patch.scanIntervalSec,
     targetPatterns: effectiveTargets,
@@ -470,6 +473,7 @@ async function load() {
   $("nextSelector").value = s.nextSelector || "";
   $("catalogAuto").checked = s.catalogAuto !== false;
   $("catalogSelector").value = s.catalogSelector || "";
+  $("captchaAuto").checked = s.captchaAuto !== false;
   $("verify").value = Math.round((s.verifyDelayMs || 10000) / 1000);
   $("scan").value = s.scanIntervalSec || 120;
   $("targets").value = (
@@ -500,12 +504,23 @@ $("test").addEventListener("click", async () => {
     await save(false);
     setMsg("测试中…");
     const res = await chrome.runtime.sendMessage({ type: "TEST_LLM" });
+    const visionText = res?.vision
+      ? res.vision.ok
+        ? "视觉识别：支持"
+        : `视觉识别：不支持（${res.vision.error || "模型没有识别出测试图"}）`
+      : "视觉识别：未检测";
     if (res?.ok) {
       setMsg(
-        `连接成功：order=${res.plan.order.join("")} confidence=${res.plan.confidence}`
+        `文字连接成功：order=${res.plan.order.join("")} confidence=${
+          res.plan.confidence
+        }；${visionText}`,
+        !res.vision?.ok
       );
     } else {
-      setMsg("连接失败：" + (res?.error || "未知错误"), true);
+      setMsg(
+        `连接失败：${res?.error || "未知错误"}；${visionText}`,
+        true
+      );
     }
   } catch (e) {
     setMsg("连接失败：" + e.message, true);

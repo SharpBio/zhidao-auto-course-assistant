@@ -11,8 +11,8 @@ import {
 } from "./orchestrator.js";
 import { addLog, getLogs, clearLogs } from "./log.js";
 import { scanTab, ensureContent, sendToTab } from "./content-client.js";
-import { detach, forget, attach, isAttached, send } from "./cdp.js";
-import { testConnection } from "./llm.js";
+import { detach, forget, attach, isAttached, send, captureScreenshot } from "./cdp.js";
+import { testConnection, solveCaptcha, ensureVisionCapability } from "./llm.js";
 import { sleep } from "../shared/util.js";
 import {
   matchTarget,
@@ -25,6 +25,7 @@ import {
 const CONTENT_SCRIPT_ID = "tq-content";
 const NEXT_TTL_MS = 2 * 60 * 1000;
 const nextHandled = new Map(); // tabId -> { key, at }
+const captchaTabs = new Set();
 
 /** 工具栏状态：关闭时显示「关」，开启时不加全局角标（避免覆盖单页暂停的 !） */
 let actionStateQueue = Promise.resolve();
@@ -250,6 +251,254 @@ async function revealPlayerControls(tabId) {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function finishYidun(tabId, ok, reason = "") {
+  try {
+    await sendToTab(tabId, { type: "YIDUN_DONE", ok, reason });
+  } catch {
+    // content 可能已经跳走
+  }
+}
+
+function bufToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** 在 Service Worker 里裁剪/标号，避免把整页截图发给内容脚本或被页面 CSP 拦。 */
+async function annotateYidunImage(image, state) {
+  if (typeof OffscreenCanvas === "undefined" || typeof createImageBitmap !== "function") {
+    return null;
+  }
+  const blob = await (await fetch(image)).blob();
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const viewport = state.viewport || { w: bitmap.width, h: bitmap.height };
+    const scale = bitmap.width / Math.max(1, viewport.w);
+    const m = state.modal;
+    const sx = Math.max(0, Math.round(m.x * scale));
+    const sy = Math.max(0, Math.round(m.y * scale));
+    const cw = Math.min(
+      bitmap.width - sx,
+      Math.max(2, Math.round(m.w * scale))
+    );
+    const ch = Math.min(
+      bitmap.height - sy,
+      Math.max(2, Math.round(m.h * scale))
+    );
+    if (cw < 2 || ch < 2) return null;
+
+    const canvas = new OffscreenCanvas(cw, ch);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, sx, sy, cw, ch, 0, 0, cw, ch);
+
+    const badge = Math.max(18, Math.round(cw / 18));
+    const line = Math.max(2, Math.round(cw / 220));
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `bold ${badge}px sans-serif`;
+    for (const tile of state.tiles || []) {
+      if (!tile?.rect) continue;
+      const x = (tile.rect.x - m.x) * scale;
+      const y = (tile.rect.y - m.y) * scale;
+      const w = tile.rect.w * scale;
+      const h = tile.rect.h * scale;
+      ctx.strokeStyle = "rgba(255, 32, 32, 0.95)";
+      ctx.lineWidth = line;
+      ctx.strokeRect(
+        Math.max(line / 2, x),
+        Math.max(line / 2, y),
+        Math.max(2, Math.min(w, cw - x)),
+        Math.max(2, Math.min(h, ch - y))
+      );
+      const bx = Math.max(badge / 2 + 2, x + badge / 2 + 3);
+      const by = Math.max(badge / 2 + 2, y + badge / 2 + 3);
+      ctx.beginPath();
+      ctx.arc(bx, by, badge / 2, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(230, 20, 20, 0.95)";
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.fillText(String(tile.index), bx, by + 1);
+    }
+
+    const out = await canvas.convertToBlob({
+      type: "image/jpeg",
+      quality: 0.9,
+    });
+    const base64 = bufToBase64(await out.arrayBuffer());
+    return "data:image/jpeg;base64," + base64;
+  } finally {
+    bitmap.close();
+  }
+}
+
+/**
+ * 网易易盾点选验证码：
+ * 检测阶段先确认当前模型能不能看图，再截图、标注、交给同一个模型识别，
+ * 最后用 CDP 真实鼠标点击目标图块。失败最多刷新重试 2 次。
+ */
+async function handleYidun(tabId, firstMsg) {
+  if (tabId == null || captchaTabs.has(tabId)) return;
+  captchaTabs.add(tabId);
+  const settings = await getSettings();
+  let succeeded = false;
+  try {
+    if (!settings.enabled || !settings.captchaAuto) {
+      await finishYidun(tabId, true, "安全验证识别已关闭");
+      return;
+    }
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      return;
+    }
+    if (!matchTarget(tab.url, settings.targetPatterns)) {
+      await finishYidun(tabId, false, "当前页不是目标页面");
+      return;
+    }
+    if (!(await hasHostPermission(tab.url))) {
+      await finishYidun(tabId, false, "当前页没有访问权限");
+      return;
+    }
+    if (await isPausedTab(tabId)) {
+      await finishYidun(tabId, false, "本页已暂停");
+      return;
+    }
+
+    // 检测/测试连接时检查当前模型是否支持图片
+    const capability = await ensureVisionCapability(settings);
+    if (!capability.ok) {
+      await addLog({
+        level: "error",
+        tabId,
+        type: "captcha",
+        q: String(firstMsg?.prompt || "").slice(0, 100),
+        note:
+          "安全验证需要图片识别，但当前模型不支持图片输入：" +
+          (capability.error || "未知原因") +
+          "。请更换视觉模型或在设置页重新测试连接。",
+      });
+      await setPausedTab(tabId, true, "当前模型不支持图片输入");
+      await finishYidun(tabId, false, capability.error || "模型不支持图片");
+      return;
+    }
+
+    await attach(tabId);
+    const pointer = getPointer(tabId);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const scanned = await sendToTab(tabId, { type: "YIDUN_SCAN" });
+      const state = scanned?.state;
+      if (!state?.found) {
+        succeeded = true;
+        break;
+      }
+      if (!Array.isArray(state.tiles) || state.tiles.length < 2) {
+        throw new Error("没有找到可点击的验证码图块");
+      }
+
+      const screenshot = await captureScreenshot(tabId);
+      let annotatedImage = null;
+      try {
+        annotatedImage = await annotateYidunImage(screenshot, state);
+      } catch {
+        annotatedImage = null;
+      }
+      if (!annotatedImage) {
+        // OffscreenCanvas 不可用时，退回页面 canvas 标注
+        const annotated = await sendToTab(tabId, {
+          type: "YIDUN_ANNOTATE",
+          image: screenshot,
+          modal: state.modal,
+          tiles: state.tiles,
+          viewport: state.viewport,
+        });
+        annotatedImage = annotated?.image || null;
+      }
+      if (!annotatedImage) throw new Error("验证码截图标注失败");
+
+      const plan = await solveCaptcha(
+        state.prompt,
+        annotatedImage,
+        state.tiles.length,
+        settings
+      );
+      await addLog({
+        level: "plan",
+        tabId,
+        type: "captcha",
+        q: state.prompt.slice(0, 100),
+        order: plan.targets.join(","),
+        confidence: plan.confidence,
+        reason: plan.reason,
+        note: attempt === 0 ? "视觉识别，开始点击" : `刷新后第 ${attempt + 1} 次识别`,
+      });
+
+      for (const targetIndex of plan.targets) {
+        const tile = state.tiles.find((t) => t.index === targetIndex);
+        if (!tile) continue;
+        await pointer.click(tabId, tile.rect, state.viewport);
+        await sleep(500);
+      }
+
+      await sleep(1800);
+      const after = await sendToTab(tabId, { type: "YIDUN_SCAN" });
+      if (!after?.state?.found) {
+        succeeded = true;
+        break;
+      }
+      if (attempt < 2) {
+        const refresh = after.state.refresh || state.refresh;
+        if (!refresh) break;
+        await addLog({
+          level: "warn",
+          tabId,
+          type: "captcha",
+          note: "安全验证未通过，刷新后重试",
+        });
+        await pointer.click(tabId, refresh, after.state.viewport || state.viewport);
+        await sleep(1500);
+      }
+    }
+
+    if (succeeded) {
+      await addLog({
+        level: "ok",
+        tabId,
+        type: "captcha",
+        note: "安全验证已通过",
+      });
+      await finishYidun(tabId, true);
+    } else {
+      await addLog({
+        level: "error",
+        tabId,
+        type: "captcha",
+        note: "安全验证未通过，已暂停本页，请手动完成",
+      });
+      await setPausedTab(tabId, true, "安全验证未通过");
+      await finishYidun(tabId, false, "安全验证未通过");
+    }
+  } catch (e) {
+    await addLog({
+      level: "error",
+      tabId,
+      type: "captcha",
+      note: "安全验证处理失败：" + e.message,
+    }).catch(() => {});
+    await setPausedTab(tabId, true, "安全验证处理失败").catch(() => {});
+    await finishYidun(tabId, false, e.message);
+  } finally {
+    captchaTabs.delete(tabId);
   }
 }
 
@@ -485,6 +734,7 @@ async function handleMessage(msg, sender) {
 
   if (type === "DIALOG_APPEARED") {
     const tabId = sender?.tab?.id;
+    if (tabId && captchaTabs.has(tabId)) return { ok: true, captchaActive: true };
     if (tabId && msg.state) {
       handleCandidate(tabId, msg.state).catch((e) => {
         addLog({
@@ -498,6 +748,21 @@ async function handleMessage(msg, sender) {
   }
 
   if (type === "DIALOG_CLOSED") {
+    return { ok: true };
+  }
+
+  if (type === "YIDUN_FOUND") {
+    const tabId = sender?.tab?.id;
+    if (!tabId) return { ok: false, error: "没有标签页" };
+    if (!captchaTabs.has(tabId)) {
+      handleYidun(tabId, msg).catch((e) => {
+        addLog({
+          level: "error",
+          tabId,
+          note: "处理安全验证失败：" + e.message,
+        }).catch(() => {});
+      });
+    }
     return { ok: true };
   }
 

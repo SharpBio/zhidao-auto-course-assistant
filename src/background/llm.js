@@ -1,6 +1,9 @@
 import { originPattern, normalizeLetters, sleep } from "../shared/util.js";
 import { getSettings } from "./settings.js";
 
+const VISION_TEST_IMAGE =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABACAYAAADlNHIOAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAANCSURBVHhe7ZaxcSMxDABdiZpSPSpGraiOjxQ5cuJI0f3oZEomsQCBO/vxATCziUUSJBbk+e3P4bAUebyNfyj+LSUgmRKQTAlIpgQkUwKSKQHJlIBkSkAyJSCZEpBMCUimBCRTApIpAcmUgGRKQDIlIJkSkEwJSKYEJFMCkjEEHJeP6zLEdfk4juM0rPnw2+UEawycLsOkPj5PMGe2J0/eL67ncfL3iNTmsLx/HcUQwAlv56MYhxzPy22cfD0v1/X3WCFoH1boe4zlbbRieUPPL9c0BdhFtKGivTrUXwhaxxNcBH/eB6flcxjujkmdfAJow66rRvMuy7v1OxVi8uTYQft05l3ZUfwWhgSnAO5A7q5v0M3pDuorBF59GIfr4VgYJ8Yo41pgUQ1ZuH5AAC6Om3hB0voPJBxQbFTmtcXDmmKfMEbk1W4e3ajt8wICqBN50QdwyO75UcaIQkQFePDkhTGigXSo+WSOoAAyqxZj+vzcgUN6xpjiPcCaY17av7hJFrJxZANGBdCiyqZkB1DRHIXAm/cKb0eG80aaTUHuW9YgKMC3KB4QRcG4sRB3qBspaC4yzysbKC7bs0ZYgKszoGBizMq8EFZeKzifP6+v0SbAnsd9xQU4niFpXtv8vBAdIHYWY8d58/7HAmabg8Ph86OMtQQ0giLGQ3vy2md08lsCzIWhONyFd+aFmAJ7kTEWb55X3mLrHIxnjW0CjGdIJpX/er2YFyIEyG/Rd54jL4gdu3eG5xZtFKAt7jhYR3S8F2iQbl1HXpKpPqUE7AGacbMA2uDtchF/G69cz6wQs991RIOE14UxgVsgXwLKsUeAssE+pPHpGj/yFkP3hQXwM3SPWX7a8z1o3g4BeqJn0KE6HIWAm7bGOK7hKpojrzauBT5HIL4Frr9TgFqcNeQHRwIHhI2K5yQaoli+vA+MorpDfwn2CaCDtBCHJmA+FgLGuYMaAdbDvI0dEiZ12ClAf4Z8H6tYIeI3Qeu8WN6t+T012C2AnyHqOmJbITTpz5iusS3vE+U78wjv2R/sF1D8CCUgmRKQTAlIpgQkUwKSKQHJlIBkSkAyJSCZEpBMCUimBCRTApIpAcmUgGRKQDIlIJm/qH5Sw+iXMCkAAAAASUVORK5CYII=";
+
 const SYSTEM_PROMPT = `你是一个严谨的答题助手，帮助完成课程弹题。只依据题目和给出的选项作答，不要引入题目以外的信息。
 输出必须是一个 JSON 对象，不要 Markdown 代码块，不要任何多余文字；键固定为 order、confidence、reason。
 order 是一个数组，必须包含且只包含题目实际给出的全部选项字母；选项数量不固定，不要套用固定数量，也不要补题目没有的字母。
@@ -206,6 +209,160 @@ export async function solve(state, settings) {
   throw lastErr || new Error("LLM 调用失败");
 }
 
+/**
+ * 检测当前配置的模型是否能看图。
+ * 用一张很小的红色测试图，不涉及任何课程/验证码内容。
+ */
+export async function testVision(settings) {
+  const llm = settings.llm;
+  if (!llm.apiKey) return { ok: false, error: "未配置 API Key" };
+  try {
+    const endpoint = endpointOf(llm.baseUrl);
+    await ensurePermitted(endpoint);
+    const messages = [
+      {
+        role: "system",
+        content: "你是图像识别测试助手，只回答用户要求的内容。",
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "这张测试图里的英文单词是什么？只回答这个单词。",
+          },
+          { type: "image_url", image_url: { url: VISION_TEST_IMAGE } },
+        ],
+      },
+    ];
+    const text = await callOnce(endpoint, llm, messages, false, 200);
+    const ok = /VISION/i.test(text);
+    return {
+      ok,
+      text,
+      error: ok
+        ? ""
+        : `当前模型没有识别出测试图片里的单词（返回：${text.slice(0, 80)}），可能不支持图片输入`,
+    };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+/** 缓存视觉能力，换模型/地址后自动失效 */
+export async function ensureVisionCapability(settings) {
+  const llm = settings.llm;
+  const sig = `${llm.baseUrl}|${llm.model}`;
+  try {
+    const { visionCapability } = await chrome.storage.local.get("visionCapability");
+    if (
+      visionCapability &&
+      visionCapability.sig === sig &&
+      Date.now() - Number(visionCapability.at || 0) < 30 * 60 * 1000
+    ) {
+      return visionCapability;
+    }
+  } catch {
+    // ignore
+  }
+  const result = await testVision(settings);
+  const cap = {
+    sig,
+    ok: !!result.ok,
+    text: String(result.text || "").slice(0, 80),
+    error: String(result.error || "").slice(0, 200),
+    at: Date.now(),
+  };
+  try {
+    await chrome.storage.local.set({ visionCapability: cap });
+  } catch {
+    // ignore
+  }
+  return cap;
+}
+
+function parseVisionTargets(content, count) {
+  let txt = String(content || "").trim();
+  txt = txt.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  let obj;
+  try {
+    obj = JSON.parse(txt);
+  } catch {
+    const m = txt.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("视觉模型输出无法解析：" + txt.slice(0, 120));
+    obj = JSON.parse(m[0]);
+  }
+
+  const raw = Array.isArray(obj.targets)
+    ? obj.targets
+    : Array.isArray(obj.order)
+      ? obj.order
+      : obj.target != null
+        ? [obj.target]
+        : obj.answer != null
+          ? [obj.answer]
+          : obj.index != null
+            ? [obj.index]
+            : [];
+  const targets = [];
+  for (const value of raw) {
+    const n = Math.round(Number(value));
+    if (Number.isInteger(n) && n >= 1 && n <= count && !targets.includes(n)) {
+      targets.push(n);
+    }
+  }
+  if (!targets.length) throw new Error("视觉模型没有返回有效的图块编号");
+  return {
+    targets,
+    confidence: Math.max(0, Math.min(1, Number(obj.confidence) || 0)),
+    reason: String(obj.reason || "").slice(0, 120),
+  };
+}
+
+/**
+ * 用当前设置里的模型识别点选验证码。
+ * image 是带编号的 data URL；返回 1-based targets。
+ */
+export async function solveCaptcha(prompt, image, count, settings) {
+  const llm = settings.llm;
+  if (!llm.apiKey) throw new Error("未配置 API Key");
+  const endpoint = endpointOf(llm.baseUrl);
+  await ensurePermitted(endpoint);
+  const messages = [
+    {
+      role: "system",
+      content:
+        "你是图形点选验证码识别器。只能依据图片和题目作答，只输出 JSON，不要 Markdown。",
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text:
+            `题目：${prompt}\n` +
+            `图中有 ${count} 个候选图块，每个图块左上角有红色编号 1~${count}。\n` +
+            "请找出符合题目要求的图块编号，可能不止一个；按点击顺序返回。\n" +
+            '只输出 JSON：{"targets":[1],"confidence":0.8,"reason":"..."}',
+        },
+        { type: "image_url", image_url: { url: image } },
+      ],
+    },
+  ];
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const text = await callOnce(endpoint, llm, messages, false, 400);
+      return parseVisionTargets(text, count);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 1) await sleep(500);
+    }
+  }
+  throw lastErr || new Error("视觉模型调用失败");
+}
+
 export async function testConnection() {
   const settings = await getSettings();
   const demo = {
@@ -218,10 +375,37 @@ export async function testConnection() {
       { letter: "D", text: "6" },
     ],
   };
+
+  const [textResult, vision] = await Promise.allSettled([
+    solve(demo, settings),
+    testVision(settings),
+  ]);
+
+  const visionResult =
+    vision.status === "fulfilled"
+      ? vision.value
+      : { ok: false, error: vision.reason?.message || String(vision.reason) };
+
   try {
-    const plan = await solve(demo, settings);
-    return { ok: true, plan };
-  } catch (e) {
-    return { ok: false, error: e.message };
+    await chrome.storage.local.set({
+      visionCapability: {
+        sig: `${settings.llm.baseUrl}|${settings.llm.model}`,
+        ok: !!visionResult.ok,
+        text: String(visionResult.text || "").slice(0, 80),
+        error: String(visionResult.error || "").slice(0, 200),
+        at: Date.now(),
+      },
+    });
+  } catch {
+    // ignore
   }
+
+  if (textResult.status !== "fulfilled") {
+    return {
+      ok: false,
+      error: textResult.reason?.message || String(textResult.reason),
+      vision: visionResult,
+    };
+  }
+  return { ok: true, plan: textResult.value, vision: visionResult };
 }

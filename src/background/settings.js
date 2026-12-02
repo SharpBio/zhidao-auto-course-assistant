@@ -9,6 +9,7 @@ const DEFAULTS = {
   nextSelector: "",
   catalogAuto: true,
   catalogSelector: "",
+  captchaAuto: true,
   verifyDelayMs: 10000,
   scanIntervalSec: 120,
   targetPatterns: DEFAULT_TARGETS.slice(),
@@ -52,6 +53,7 @@ export async function getSettings() {
   out.nextSelector = String(out.nextSelector || "").trim().slice(0, 300);
   out.catalogAuto = out.catalogAuto !== false;
   out.catalogSelector = String(out.catalogSelector || "").trim().slice(0, 300);
+  out.captchaAuto = out.captchaAuto !== false;
   out.targetPatterns = normalizeTargets(
     Array.isArray(settings?.targetPatterns)
       ? settings.targetPatterns
