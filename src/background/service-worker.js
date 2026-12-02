@@ -450,7 +450,7 @@ async function handleYidun(tabId, firstMsg) {
         await sleep(500);
       }
 
-      await sleep(1800);
+      await sleep(2500);
       const after = await sendToTab(tabId, { type: "YIDUN_SCAN" });
       if (!after?.state?.found) {
         succeeded = true;

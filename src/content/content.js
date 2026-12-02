@@ -17,6 +17,7 @@
   let captchaActive = false;
   let captchaSent = false;
   let captchaBusy = false;
+  let captchaActiveAt = 0;
 
   function applySettings(settings) {
     const prevSelector = nextSelector;
@@ -30,11 +31,13 @@
     if ((!captchaAuto || !engineEnabled) && captchaActive) {
       captchaActive = false;
       captchaSent = false;
+      captchaActiveAt = 0;
       resumeAfterCaptcha();
     }
     if (!captchaAuto) {
       captchaActive = false;
       captchaSent = false;
+      captchaActiveAt = 0;
     }
     // 改了选择器后，之前“没找到按钮”的放弃状态应该重置，允许重新尝试
     if (prevSelector !== nextSelector) {
@@ -954,15 +957,27 @@
       if (captchaActive) {
         captchaActive = false;
         captchaSent = false;
+        captchaActiveAt = 0;
         captchaCooldownUntil = 0;
+        if (!findDialog()) stopKeepalive();
         resumeAfterCaptcha();
       }
       return;
     }
-    if (captchaActive || Date.now() < captchaCooldownUntil) return;
+    if (captchaActive || Date.now() < captchaCooldownUntil) {
+      // 后台如果中途被回收，避免视频永久停在这里
+      if (captchaActive && Date.now() - captchaActiveAt > 90000) {
+        captchaActive = false;
+        captchaSent = false;
+        captchaCooldownUntil = Date.now() + 15000;
+      }
+      return;
+    }
 
     captchaActive = true;
     captchaSent = true;
+    captchaActiveAt = Date.now();
+    startKeepalive();
     pauseForCaptcha();
     captchaBusy = true;
     try {
@@ -985,6 +1000,8 @@
   function finishYidun(msg) {
     captchaActive = false;
     captchaSent = false;
+    captchaActiveAt = 0;
+    if (!findDialog()) stopKeepalive();
     if (msg?.ok) {
       captchaCooldownUntil = Date.now() + 5000;
       resumeAfterCaptcha();
