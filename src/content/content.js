@@ -19,6 +19,49 @@
   let captchaBusy = false;
   let captchaActiveAt = 0;
 
+  function findPlayOverlay() {
+    const nodes = [
+      ...document.querySelectorAll("#playButton .bigPlayButton"),
+      ...document.querySelectorAll("#playButton"),
+      ...document.querySelectorAll(".playButton .bigPlayButton"),
+    ];
+    return nodes.find((el) => visible(el)) || null;
+  }
+
+  function catalogCurrentRow() {
+    if (!catalogAuto) return null;
+    const cat = scanCatalog(false);
+    return cat.currentIndex >= 0 ? cat.rows[cat.currentIndex] : null;
+  }
+
+  let playClickAt = 0;
+
+  async function requestPlay(reason = "") {
+    if (Date.now() - playClickAt < 1800) return;
+    playClickAt = Date.now();
+    const video = mainVideo();
+    try {
+      const res = await requestBg({ type: "PLAY_VIDEO", reason });
+      if (!res?.ok) return;
+    } catch {
+      return;
+    }
+    // 站点的大播放按钮有时只负责恢复 UI，不会把 ended 视频重新拉到 0；
+    // 这里只作为兜底，仍然先走 CDP 点击真实按钮。
+    setTimeout(() => {
+      if (!autoResume) return;
+      const v = mainVideo();
+      if (!v || !v.paused) return;
+      try {
+        if (v.ended) v.currentTime = 0;
+        const p = v.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch {
+        // ignore
+      }
+    }, 900);
+  }
+
   function applySettings(settings) {
     const prevSelector = nextSelector;
     autoResume = !settings || settings.autoResumeVideo !== false;
@@ -413,10 +456,24 @@
     if (!video || nextHandled.has(video)) return;
     if (captchaActive) return;
     if (!engineEnabled || !autoNext) return;
+
     if (video !== mainVideo()) {
       nextHandled.add(video);
       return;
     }
+
+    // 目录显示当前视频没完成时，不把“刚加载出来就是片尾”当成看完；
+    // 先点播放按钮继续播，避免又跳回同一个未完成视频。
+    const currentRow = catalogCurrentRow();
+    if (currentRow && !currentRow.done) {
+      requestPlay("目录当前视频未完成");
+      return;
+    }
+    if (findPlayOverlay() && !currentRow && catalogAuto) {
+      requestPlay("视频停在片尾且显示播放按钮");
+      return;
+    }
+
     // 只认“最近实际在播放”的主视频，避免历史 video/隐藏视频的 ended 触发跳集
     if (!activeVideo || video !== activeVideo) {
       nextHandled.add(video);
@@ -501,6 +558,19 @@
       nextHandled.add(video);
       return;
     }
+
+    const currentRow = catalogCurrentRow();
+    if (currentRow && !currentRow.done) {
+      requestPlay("目录当前视频未完成");
+      clearNextTimer(video);
+      return;
+    }
+    if (findPlayOverlay() && !currentRow && catalogAuto) {
+      requestPlay("视频停在片尾且显示播放按钮");
+      clearNextTimer(video);
+      return;
+    }
+
     if (!activeVideo || video !== activeVideo) {
       nextHandled.add(video);
       return;
@@ -1042,6 +1112,12 @@
       duration - video.currentTime <= 3;
     const videoDone = !!video.ended || nearEnd;
 
+    // 目录里找不到当前项时，播放按钮说明视频只是停在片尾，不是完成。
+    if (!currentRow && findPlayOverlay() && catalogAuto) {
+      requestPlay("10 分钟检查：片尾播放按钮");
+      return;
+    }
+
     // 目录里有当前项时，以目录的完成状态为准，视频时长只作兜底。
     const complete = currentRow ? currentRow.done : videoDone;
     if (!complete) return;
@@ -1503,6 +1579,17 @@
       return { rect: rectOf(video), viewport: vp(), found: true };
     }
 
+    if (msg.target === "play") {
+      const button = findPlayOverlay();
+      if (!button) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(button),
+        viewport: vp(),
+        found: true,
+        ...hitTest(button),
+      };
+    }
+
     if (msg.target === "catalog") {
       const cat = scanCatalog(true);
       const index = Number(msg.index);
@@ -1690,7 +1777,15 @@
     if (captchaActive) return;
     if (findDialog()) return; // 弹窗期间不抢播放
     const video = mainVideo();
-    if (!video || video.ended) return;
+    if (!video) return;
+    if (catalogAuto && findPlayOverlay() && video.paused) {
+      const currentRow = catalogCurrentRow();
+      if (!currentRow || !currentRow.done) {
+        requestPlay("自动恢复：播放按钮");
+        return;
+      }
+    }
+    if (video.ended) return;
     if (!video.currentSrc && !video.src) return;
     if (!video.paused) return;
 

@@ -254,6 +254,46 @@ async function revealPlayerControls(tabId) {
   }
 }
 
+async function handlePlayVideo(tabId, msg) {
+  if (tabId == null) return { ok: false, error: "没有标签页" };
+  const settings = await getSettings();
+  if (!settings.enabled || !settings.autoResumeVideo) {
+    return { ok: false, found: false, error: "自动恢复视频已关闭" };
+  }
+  if (await isPausedTab(tabId)) {
+    return { ok: false, found: false, error: "本页已暂停" };
+  }
+  if (captchaTabs.has(tabId)) {
+    return { ok: false, found: false, error: "安全验证进行中" };
+  }
+  let prep;
+  try {
+    prep = await sendToTab(tabId, { type: "PREPARE", target: "play" });
+  } catch {
+    return { ok: false, found: false, error: "content script 不可达" };
+  }
+  if (!prep?.rect || !prep.viewport) {
+    return { ok: false, found: false, error: "没有可见的播放按钮" };
+  }
+  try {
+    await attach(tabId);
+    await getPointer(tabId).click(tabId, prep.rect, prep.viewport, {
+      center: true,
+    });
+  } catch (e) {
+    return { ok: false, found: true, error: "点击播放按钮失败：" + e.message };
+  }
+  await addLog({
+    level: "info",
+    tabId,
+    type: "video",
+    note: "点击播放按钮" + (msg?.reason ? `（${String(msg.reason).slice(0, 80)}）` : ""),
+    nextCovered: prep.covered === true,
+    nextHitTop: prep.hitTop || "",
+  });
+  return { ok: true, found: true };
+}
+
 async function finishYidun(tabId, ok, reason = "") {
   try {
     await sendToTab(tabId, { type: "YIDUN_DONE", ok, reason });
@@ -787,6 +827,15 @@ async function handleMessage(msg, sender) {
       return await handleVideoEnded(tabId, msg);
     } catch (e) {
       return { ok: false, retry: false, error: e.message };
+    }
+  }
+
+  if (type === "PLAY_VIDEO") {
+    const tabId = sender?.tab?.id;
+    try {
+      return await handlePlayVideo(tabId, msg);
+    } catch (e) {
+      return { ok: false, error: e.message };
     }
   }
 
