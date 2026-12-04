@@ -92,6 +92,9 @@ async function refresh() {
   allow.dataset.pattern = needAllow ? pattern : "";
   if (needAllow) allow.textContent = `＋ 将本页设为目标（${pattern}）`;
 
+  const isExamPage = /onlineexamh5/i.test(tab?.url || "");
+  $("examStart").hidden = !(isExamPage && res.isTarget && res.hostGranted);
+
   try {
     const lr = await chrome.runtime.sendMessage({ type: "GET_LOGS" });
     const logs = (lr?.logs || []).slice(0, 3);
@@ -279,6 +282,21 @@ async function init() {
       setMsg("已加入目标页面，正在注入…");
     } catch (e) {
       setMsg("加入失败：" + e.message, true);
+    }
+    await refresh();
+  });
+
+  $("examStart").addEventListener("click", async () => {
+    setMsg("正在读取作业/考试入口…");
+    try {
+      const r = await chrome.runtime.sendMessage({
+        type: "EXAM_START",
+        tabId: tab?.id,
+      });
+      if (!r?.ok) setMsg(r?.error || "启动失败", true);
+      else setMsg(`已开始批量答题，记录到 ${r.entries} 个入口`);
+    } catch (e) {
+      setMsg("启动失败：" + e.message, true);
     }
     await refresh();
   });

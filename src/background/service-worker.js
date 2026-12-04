@@ -12,7 +12,7 @@ import {
 import { addLog, getLogs, clearLogs } from "./log.js";
 import { scanTab, ensureContent, sendToTab } from "./content-client.js";
 import { detach, forget, attach, isAttached, send, captureScreenshot } from "./cdp.js";
-import { testConnection, solveCaptcha, ensureVisionCapability } from "./llm.js";
+import { testConnection, solveCaptcha, ensureVisionCapability, solveExam } from "./llm.js";
 import { sleep } from "../shared/util.js";
 import {
   matchTarget,
@@ -26,6 +26,7 @@ const CONTENT_SCRIPT_ID = "tq-content";
 const NEXT_TTL_MS = 2 * 60 * 1000;
 const nextHandled = new Map(); // tabId -> { key, at }
 const captchaTabs = new Set();
+const examRuns = new Map(); // tabId -> run state
 
 /** 工具栏状态：关闭时显示「关」，开启时不加全局角标（避免覆盖单页暂停的 !） */
 let actionStateQueue = Promise.resolve();
@@ -292,6 +293,288 @@ async function handlePlayVideo(tabId, msg) {
     nextHitTop: prep.hitTop || "",
   });
   return { ok: true, found: true };
+}
+
+async function scanExam(tabId) {
+  const res = await sendToTab(tabId, { type: "EXAM_SCAN" });
+  return res?.state || null;
+}
+
+async function clickExamTarget(tabId, target, extra = {}) {
+  let prep;
+  try {
+    prep = await sendToTab(tabId, { type: "PREPARE", target, ...extra });
+  } catch {
+    return { ok: false, error: "content script 不可达" };
+  }
+  if (!prep?.rect || !prep.viewport) {
+    return { ok: false, error: `未找到可点击元素：${target}` };
+  }
+  await attach(tabId);
+  await getPointer(tabId).click(tabId, prep.rect, prep.viewport, {
+    center: true,
+  });
+  return { ok: true, text: prep.text || "" };
+}
+
+async function answerExamPaper(tabId, run, settings) {
+  const initial = await scanExam(tabId);
+  if (!initial || initial.kind !== "paper") return false;
+  const total = initial.total || 1;
+  let current = initial.index || 0;
+
+  for (let guard = 0; guard < total + 4; guard++) {
+    let paper = await scanExam(tabId);
+    if (!paper) throw new Error("考试页面消失");
+    if (paper.kind === "list") return true;
+    if (paper.kind !== "paper") {
+      await sleep(700);
+      continue;
+    }
+    if (Array.isArray(paper.dialogButtons) && paper.dialogButtons.length) {
+      const ok = await clickExamTarget(tabId, "examConfirm");
+      if (ok.ok) await sleep(900);
+      continue;
+    }
+
+    if (!paper.stem) {
+      await addLog({
+        level: "warn",
+        tabId,
+        type: "exam",
+        note: `第 ${paper.number || current + 1} 题未抽取到题干，只能根据选项作答`,
+      });
+    }
+
+    const plan = await solveExam(paper, settings);
+    await addLog({
+      level: "plan",
+      tabId,
+      type: "exam",
+      q: String(paper.stem || "").slice(0, 120),
+      order: plan.answers.join(""),
+      confidence: plan.confidence,
+      reason: plan.reason,
+      note: `作业/考试第 ${paper.number || current + 1} 题，开始选择`,
+    });
+
+    let selected = new Set(
+      paper.options.filter((o) => o.selected).map((o) => o.letter)
+    );
+    for (const letter of plan.answers) {
+      if (selected.has(letter)) continue;
+      const clicked = await clickExamTarget(tabId, "examOption", { letter });
+      if (!clicked.ok) {
+        throw new Error(`点击选项 ${letter} 失败：${clicked.error || ""}`);
+      }
+      await sleep(250);
+      selected.add(letter);
+    }
+
+    const after = await scanExam(tabId);
+    if (after?.kind === "paper") {
+      const chosen = new Set(
+        after.options.filter((o) => o.selected).map((o) => o.letter)
+      );
+      if (!plan.answers.every((l) => chosen.has(l))) {
+        // 再补一次，仍然失败就停下，避免在错误答案上提交
+        for (const letter of plan.answers) {
+          if (!chosen.has(letter)) {
+            await clickExamTarget(tabId, "examOption", { letter });
+            await sleep(250);
+          }
+        }
+      }
+    }
+
+    const last = (paper.index || 0) >= total - 1 || !paper.next;
+    if (last) {
+      const submitted = await clickExamTarget(tabId, "examSubmit");
+      if (!submitted.ok) throw new Error("找不到提交试卷按钮");
+      await sleep(1800);
+      let afterSubmit = await scanExam(tabId);
+      if (afterSubmit?.dialogButtons?.length) {
+        await clickExamTarget(tabId, "examConfirm");
+        await sleep(1400);
+        afterSubmit = await scanExam(tabId);
+      }
+      return true;
+    }
+
+    const beforeIndex = paper.index || 0;
+    const next = await clickExamTarget(tabId, "examNext");
+    if (!next.ok) throw new Error("找不到下一题按钮");
+    await sleep(900);
+    let nextPaper = await scanExam(tabId);
+    if (nextPaper?.kind === "paper" && (nextPaper.index || 0) === beforeIndex) {
+      await clickExamTarget(tabId, "examNext");
+      await sleep(900);
+      nextPaper = await scanExam(tabId);
+    }
+    if (!nextPaper || nextPaper.kind !== "paper") {
+      // 可能是最后一题直接进入提交/结果页
+      return true;
+    }
+    current = nextPaper.index || current + 1;
+  }
+  throw new Error("题目数量超过预期，停止答题");
+}
+
+async function runExam(tabId, run) {
+  let step = 0;
+  try {
+    while (run.active && step++ < 80) {
+      const state = await scanExam(tabId);
+      if (!state) {
+        await sleep(1000);
+        continue;
+      }
+      if (state.kind === "list") {
+        const entries = state.entries || [];
+        run.entries = entries;
+        for (const e of entries) {
+          if (!run.entriesSeen.has(e.title)) {
+            run.entriesSeen.add(e.title);
+            await addLog({
+              level: "info",
+              tabId,
+              type: "exam",
+              note: `发现答题入口：${e.title || "(无标题)"} [${e.status || "无按钮"}]`,
+            });
+          }
+        }
+        const nextEntry = entries.find(
+          (e) => e.canStart && !run.done.has(e.title || `#${e.index}`)
+        );
+        if (!nextEntry) {
+          await addLog({
+            level: "ok",
+            tabId,
+            type: "exam",
+            note: `作业/考试处理完成：已处理 ${run.done.size} 个入口`,
+          });
+          run.active = false;
+          break;
+        }
+        const key = nextEntry.title || `#${nextEntry.index}`;
+        await addLog({
+          level: "info",
+          tabId,
+          type: "exam",
+          note: `进入答题入口：${nextEntry.title || key}`,
+        });
+        const clicked = await clickExamTarget(tabId, "examEntry", {
+          index: nextEntry.index,
+        });
+        if (!clicked.ok) {
+          run.done.add(key);
+          await addLog({
+            level: "warn",
+            tabId,
+            type: "exam",
+            note: `入口点击失败，跳过：${nextEntry.title || key}`,
+          });
+          continue;
+        }
+        await sleep(2600);
+        let paper = await scanExam(tabId);
+        for (let wait = 0; paper?.kind === "list" && wait < 3; wait++) {
+          await sleep(1200);
+          paper = await scanExam(tabId);
+        }
+        if (paper?.kind === "paper") {
+          await answerExamPaper(tabId, run, await getSettings());
+          run.done.add(key);
+          await addLog({
+            level: "ok",
+            tabId,
+            type: "exam",
+            note: `已完成并提交：${nextEntry.title || key}`,
+          });
+        } else {
+          run.done.add(key);
+          await addLog({
+            level: "warn",
+            tabId,
+            type: "exam",
+            note: `点击后未进入答题页，跳过：${nextEntry.title || key}`,
+          });
+        }
+        await chrome.tabs.update(tabId, { url: run.listUrl });
+        await sleep(2600);
+        continue;
+      }
+      if (state.kind === "paper") {
+        await answerExamPaper(tabId, run, await getSettings());
+        await chrome.tabs.update(tabId, { url: run.listUrl });
+        await sleep(2600);
+        continue;
+      }
+      if (state.dialogButtons?.length) {
+        await clickExamTarget(tabId, "examConfirm");
+        await sleep(800);
+        continue;
+      }
+      await sleep(1000);
+    }
+  } catch (e) {
+    await addLog({
+      level: "error",
+      tabId,
+      type: "exam",
+      note: "作业/考试自动答题失败：" + e.message,
+    }).catch(() => {});
+    await setPausedTab(tabId, true, "作业/考试自动答题失败").catch(() => {});
+  } finally {
+    run.active = false;
+    examRuns.delete(tabId);
+  }
+}
+
+async function startExam(tabId) {
+  if (tabId == null) return { ok: false, error: "没有标签页" };
+  if (examRuns.has(tabId)) return { ok: false, error: "本页已在批量答题" };
+  const settings = await getSettings();
+  if (!settings.enabled) return { ok: false, error: "自动答题已关闭" };
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return { ok: false, error: "标签页已关闭" };
+  }
+  if (!matchTarget(tab.url, settings.targetPatterns)) {
+    return { ok: false, error: "当前页不在目标页面列表" };
+  }
+  if (!(await hasHostPermission(tab.url))) {
+    return { ok: false, error: "当前页没有访问权限" };
+  }
+  if (await isPausedTab(tabId)) {
+    return { ok: false, error: "本页已暂停，请先恢复" };
+  }
+  if (!(await ensureContent(tabId))) {
+    return { ok: false, error: "content script 未注入" };
+  }
+  const state = await scanExam(tabId);
+  if (!state || state.kind !== "list") {
+    return { ok: false, error: "当前页不是作业/考试列表" };
+  }
+  const entries = state.entries || [];
+  await addLog({
+    level: "info",
+    tabId,
+    type: "exam",
+    note: `开始批量答题：记录到 ${entries.length} 个入口，可作答 ${entries.filter((e) => e.canStart).length} 个`,
+  });
+  const run = {
+    active: true,
+    listUrl: tab.url,
+    entries,
+    entriesSeen: new Set(),
+    done: new Set(),
+  };
+  examRuns.set(tabId, run);
+  runExam(tabId, run).catch(() => {});
+  return { ok: true, entries: entries.length };
 }
 
 async function finishYidun(tabId, ok, reason = "") {
@@ -804,6 +1087,15 @@ async function handleMessage(msg, sender) {
       });
     }
     return { ok: true };
+  }
+
+  if (type === "EXAM_START") {
+    const tabId = msg.tabId || sender?.tab?.id;
+    try {
+      return await startExam(tabId);
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
   }
 
   if (type === "GET_CATALOG") {

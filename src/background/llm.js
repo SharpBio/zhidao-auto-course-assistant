@@ -363,6 +363,95 @@ export async function solveCaptcha(prompt, image, count, settings) {
   throw lastErr || new Error("视觉模型调用失败");
 }
 
+function parseExamAnswers(content, state) {
+  let txt = String(content || "").trim();
+  txt = txt.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  let obj;
+  try {
+    obj = JSON.parse(txt);
+  } catch {
+    const m = txt.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("考试答题输出无法解析：" + txt.slice(0, 120));
+    obj = JSON.parse(m[0]);
+  }
+  const valid = state.options.map((o) => o.letter);
+  const raw = Array.isArray(obj.answers)
+    ? obj.answers
+    : Array.isArray(obj.order)
+      ? obj.order
+      : obj.answer != null
+        ? [obj.answer]
+        : [];
+  const flat = [];
+  for (const item of raw) {
+    for (const letter of normalizeLetters(String(item))) {
+      if (valid.includes(letter) && !flat.includes(letter)) flat.push(letter);
+    }
+  }
+  if (!flat.length) throw new Error("模型没有返回有效答案");
+  const answers =
+    state.type === "multi" ? flat : [flat[0]];
+  return {
+    answers,
+    confidence: Math.max(0, Math.min(1, Number(obj.confidence) || 0)),
+    reason: String(obj.reason || "").slice(0, 120),
+  };
+}
+
+/** 作业/考试题：一次返回完整答案集合；多选返回多个字母 */
+export async function solveExam(state, settings) {
+  const llm = settings.llm;
+  if (!llm.apiKey) throw new Error("未配置 API Key");
+  const endpoint = endpointOf(llm.baseUrl);
+  await ensurePermitted(endpoint);
+  const typeName =
+    state.type === "multi"
+      ? "多选题（正确项可能不止一个）"
+      : state.type === "judge"
+        ? "判断题"
+        : "单选题";
+  const options = state.options
+    .map((o) => `${o.letter}. ${o.text}`)
+    .join("\n");
+  const messages = [
+    {
+      role: "system",
+      content:
+        "你是严谨的课程作业/考试答题助手。只依据题干和选项作答，不编造。只输出 JSON，不要 Markdown。",
+    },
+    {
+      role: "user",
+      content:
+        `课程/试卷：${state.title || "未知"}\n` +
+        `题型：${typeName}\n` +
+        `题干：${state.stem || "（题干未成功抽取，请仅根据选项和课程背景判断）"}\n` +
+        `选项：\n${options}\n` +
+        `返回格式：{"answers":["A"],"confidence":0.8,"reason":"..."}\n` +
+        `单选题/判断题 answers 恰好一个字母；多选题 answers 给出全部正确项。字母只能来自 ${state.options
+          .map((o) => o.letter)
+          .join("/")}。`,
+    },
+  ];
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const content = await callOnce(
+        endpoint,
+        llm,
+        messages,
+        attempt === 0,
+        attempt === 2 ? 900 : 600
+      );
+      return parseExamAnswers(content, state);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await sleep(500);
+    }
+  }
+  throw lastErr || new Error("考试答题模型调用失败");
+}
+
 export async function testConnection() {
   const settings = await getSettings();
   const demo = {

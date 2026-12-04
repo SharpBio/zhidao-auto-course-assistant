@@ -3,6 +3,8 @@
 
 export const DEFAULT_TARGETS = [
   "https://studyvideoh5.zhihuishu.com/*",
+  "https://onlineexamh5new.zhihuishu.com/*",
+  "https://onlineexamh5.zhihuishu.com/*",
 ];
 
 const SCHEMES = new Set(["http", "https", "*"]);

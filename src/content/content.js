@@ -1081,6 +1081,252 @@
     }
   }
 
+  // ---------- 作业/考试批量答题 ----------
+  function visibleDeep(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    let cur = el;
+    while (cur) {
+      const cs = getComputedStyle(cur);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.opacity === "0"
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function textOfEl(el) {
+    return (el?.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function examPaperState() {
+    const subjects = [...document.querySelectorAll(".examPaper_subject")];
+    if (!subjects.length) return null;
+    const currentIndex = subjects.findIndex((s) => visibleDeep(s));
+    if (currentIndex < 0) return null;
+    const subject = subjects[currentIndex];
+    const typeText = textOfEl(subject.querySelector(".subject_type"));
+    const type = /多选/.test(typeText)
+      ? "multi"
+      : /判断/.test(typeText)
+        ? "judge"
+        : "single";
+
+    let stem = textOfEl(subject.querySelector(".subject_describe"));
+    if (!stem) {
+      const clone = subject.querySelector(".subject_stem")?.cloneNode(true);
+      if (clone) {
+        clone
+          .querySelectorAll(".subject_type_describe, .images-wrap, input")
+          .forEach((n) => n.remove());
+        stem = textOfEl(clone);
+      }
+    }
+
+    const options = [...subject.querySelectorAll(".subject_node .nodeLab")]
+      .map((lab) => {
+        const letterEl = lab.querySelector(".ABCase, .mr10");
+        const m = textOfEl(letterEl).match(/[A-Z]/i);
+        const letter = m ? m[0].toUpperCase() : "";
+        const text = textOfEl(
+          lab.querySelector(".node_detail, .examquestions-answer")
+        );
+        const input = lab.querySelector('input[type="radio"], input[type="checkbox"]');
+        const target = lab.querySelector(".label") || lab;
+        return {
+          letter,
+          text,
+          selected: !!input?.checked,
+          rect: rectOf(target),
+        };
+      })
+      .filter((o) => o.letter && o.rect);
+
+    const title =
+      textOfEl(
+        document.querySelector(
+          ".tit_operate_box .titleLength, .examPaper_box h1, .course_name"
+        )
+      ) || document.title;
+    const numberText = textOfEl(
+      subject.querySelector(".subject_num, .subject_num span")
+    );
+    const number = Number((numberText.match(/\d+/) || [])[0] || currentIndex + 1);
+
+    const buttons = [...document.querySelectorAll(".switch-btn-box button")].filter(
+      visibleDeep
+    );
+    const nextButton = buttons.find((b) => /下一题/.test(textOfEl(b))) || null;
+    const prevButton = buttons.find((b) => /上一题/.test(textOfEl(b))) || null;
+    const submitButton =
+      [...document.querySelectorAll(".btnStyleXSumit, button")].find(
+        (b) => visibleDeep(b) && /提交作业|提交试卷|交卷/.test(textOfEl(b))
+      ) || null;
+
+    const dialogButtons = [
+      ...document.querySelectorAll(
+        ".el-message-box__btns button, .dialog-wrapper button, .el-dialog__footer button"
+      ),
+    ]
+      .filter(visibleDeep)
+      .map((b) => ({ text: textOfEl(b), rect: rectOf(b) }))
+      .filter((b) => b.rect);
+
+    return {
+      kind: "paper",
+      title,
+      total: subjects.length,
+      index: currentIndex,
+      number,
+      type,
+      stem,
+      options,
+      next: nextButton
+        ? { text: textOfEl(nextButton), rect: rectOf(nextButton) }
+        : null,
+      prev: prevButton
+        ? { text: textOfEl(prevButton), rect: rectOf(prevButton) }
+        : null,
+      submit: submitButton
+        ? { text: textOfEl(submitButton), rect: rectOf(submitButton) }
+        : null,
+      dialogButtons,
+      viewport: vp(),
+    };
+  }
+
+  function examListState() {
+    const wraps = [...document.querySelectorAll(".examItemWrap")];
+    if (!wraps.length) return null;
+    const entries = wraps
+      .map((wrap, index) => {
+        const title = textOfEl(wrap.querySelector(".examTit .name"));
+        const button = wrap.querySelector(".jobExamComBtn");
+        const status = textOfEl(button);
+        return {
+          index,
+          title,
+          status,
+          canStart: !!button && /开始答题|继续答题/.test(status) && visibleDeep(button),
+          rect: rectOf(button),
+        };
+      })
+      .filter((e) => e.title);
+    return {
+      kind: "list",
+      entries,
+      startable: entries.filter((e) => e.canStart),
+      viewport: vp(),
+    };
+  }
+
+  function examState() {
+    const paper = examPaperState();
+    if (paper) return paper;
+    const list = examListState();
+    if (list) return list;
+    return { kind: "other", viewport: vp() };
+  }
+
+  function currentExamOption(letter) {
+    const subjects = [...document.querySelectorAll(".examPaper_subject")];
+    const subject = subjects.find((s) => visibleDeep(s));
+    if (!subject) return null;
+    for (const lab of subject.querySelectorAll(".subject_node .nodeLab")) {
+      const m = textOfEl(lab.querySelector(".ABCase, .mr10")).match(/[A-Z]/i);
+      if (m && m[0].toUpperCase() === letter) {
+        return lab.querySelector(".label") || lab;
+      }
+    }
+    return null;
+  }
+
+  function findExamButton(re) {
+    const candidates = [
+      ...document.querySelectorAll(
+        ".switch-btn-box button, .btnStyleXSumit, .el-message-box__btns button, .dialog-wrapper button, .el-dialog__footer button"
+      ),
+    ];
+    return candidates.find((b) => visibleDeep(b) && re.test(textOfEl(b))) || null;
+  }
+
+  async function prepareExam(msg) {
+    const target = msg.target;
+    if (target === "examEntry") {
+      const list = examListState();
+      const idx = Number(msg.index);
+      const entry = list?.entries?.find((e) => e.index === idx);
+      const btn = entry?.canStart
+        ? document.querySelectorAll(".examItemWrap")[idx]?.querySelector(
+            ".jobExamComBtn"
+          )
+        : null;
+      if (!btn) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(btn),
+        viewport: vp(),
+        found: true,
+        text: entry.title,
+        ...hitTest(btn),
+      };
+    }
+
+    if (target === "examOption") {
+      const el = currentExamOption(String(msg.letter || "").toUpperCase());
+      if (!el) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(el),
+        viewport: vp(),
+        found: true,
+        ...hitTest(el),
+      };
+    }
+
+    if (target === "examNext") {
+      const btn = findExamButton(/下一题/);
+      if (!btn) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(btn),
+        viewport: vp(),
+        found: true,
+        text: textOfEl(btn),
+        ...hitTest(btn),
+      };
+    }
+
+    if (target === "examSubmit") {
+      const btn = findExamButton(/提交作业|提交试卷|交卷/);
+      if (!btn) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(btn),
+        viewport: vp(),
+        found: true,
+        text: textOfEl(btn),
+        ...hitTest(btn),
+      };
+    }
+
+    if (target === "examConfirm") {
+      const btn = findExamButton(/确定|确认|提交|是$|继续/);
+      if (!btn) return { rect: null, viewport: vp(), found: false };
+      return {
+        rect: rectOf(btn),
+        viewport: vp(),
+        found: true,
+        text: textOfEl(btn),
+        ...hitTest(btn),
+      };
+    }
+
+    return null;
+  }
+
   const PERIODIC_CHECK_MS = 10 * 60 * 1000;
   let periodicInFlight = false;
 
@@ -1555,6 +1801,16 @@
       return;
     }
 
+    if (msg.type === "EXAM_SCAN") {
+      try {
+        startKeepalive();
+        sendResponse({ ok: true, state: examState() });
+      } catch (e) {
+        sendResponse({ ok: false, error: e.message });
+      }
+      return;
+    }
+
     if (msg.type === "PROBE_NEXT") {
       try {
         const hit = findNextButton();
@@ -1674,6 +1930,10 @@
         fromSelector: hit.fromSelector,
         ...hitTest(hit.el),
       };
+    }
+
+    if (String(msg.target || "").startsWith("exam")) {
+      return await prepareExam(msg);
     }
 
     const dlg = findDialog();

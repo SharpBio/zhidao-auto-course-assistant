@@ -85,6 +85,10 @@ assert.equal(
   matchTarget("https://studyvideoh5.zhihuishu.com/course/1", DEFAULT_TARGETS),
   true
 );
+assert.equal(
+  matchTarget("https://onlineexamh5new.zhihuishu.com/stuExamWeb.html#/webExamList?recruitId=x", DEFAULT_TARGETS),
+  true
+);
 assert.equal(matchTarget("https://other.zhihuishu.com/x", DEFAULT_TARGETS), false);
 assert.equal(matchTarget("http://localhost:8000/x", DEFAULT_TARGETS), false);
 assert.equal(matchTarget("https://example.com/course/1", ["https://example.com/course/*"]), true);

@@ -10,15 +10,25 @@
     "48": "src/icons/icon48.png",
     "128": "src/icons/icon128.png"
   },
-  "permissions": ["debugger", "storage", "alarms", "tabs", "scripting"],
+  "permissions": [
+    "debugger",
+    "storage",
+    "alarms",
+    "tabs",
+    "scripting"
+  ],
   "host_permissions": [
+    "https://onlineexamh5.zhihuishu.com/*",
+    "https://onlineexamh5new.zhihuishu.com/*",
     "https://studyvideoh5.zhihuishu.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
     "https://localhost/*",
     "https://127.0.0.1/*"
   ],
-  "optional_host_permissions": ["<all_urls>"],
+  "optional_host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "src/background/service-worker.js",
     "type": "module"
