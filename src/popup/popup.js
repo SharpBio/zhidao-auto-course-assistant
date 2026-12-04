@@ -299,6 +299,7 @@ async function init() {
         tabId: tab?.id,
       });
       if (!r?.ok) setMsg(r?.error || "启动失败", true);
+      else if (r.paper) setMsg("已从当前答题页开始批量答题，提交后回到目录");
       else setMsg(`已开始批量答题，记录到 ${r.entries} 个入口`);
     } catch (e) {
       setMsg("启动失败：" + e.message, true);

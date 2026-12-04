@@ -765,6 +765,51 @@ async function answerExamPaper(tabId, run, settings) {
   throw new Error("题目数量超过预期，停止答题");
 }
 
+async function findExamListTab(preferredTabId) {
+  let tabs = [];
+  try {
+    const preferred = await chrome.tabs.get(preferredTabId);
+    tabs = await chrome.tabs.query({ windowId: preferred.windowId });
+  } catch {
+    tabs = await chrome.tabs.query({});
+  }
+  try {
+    const all = await chrome.tabs.query({});
+    const seen = new Set(tabs.map((t) => t.id));
+    for (const t of all) if (!seen.has(t.id)) tabs.push(t);
+  } catch {
+    // ignore
+  }
+  const activeIds = new Set();
+  try {
+    const active = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    for (const t of active) if (t.id != null) activeIds.add(t.id);
+  } catch {
+    // ignore
+  }
+  tabs.sort((a, b) => {
+    const score = (t) =>
+      (t.id === preferredTabId ? 4 : 0) +
+      (activeIds.has(t.id) ? 2 : 0) +
+      (t.active ? 1 : 0);
+    return score(b) - score(a);
+  });
+  for (const t of tabs) {
+    if (t.id == null || !/onlineexamh5/i.test(t.url || "")) continue;
+    try {
+      if (!(await ensureContent(t.id))) continue;
+      const state = await scanExam(t.id);
+      if (state?.kind === "list") return t;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 async function findExamPaperTab(preferredTabId) {
   let tabs = [];
   try {
@@ -1069,20 +1114,39 @@ async function startExam(tabId) {
     return { ok: false, error: "content script 未注入" };
   }
   const state = await scanExam(tabId);
-  if (!state || state.kind !== "list") {
-    return { ok: false, error: "当前页不是作业/考试列表" };
+  if (!state) return { ok: false, error: "当前页没有识别到作业/考试内容" };
+
+  let entries = [];
+  let listTab = null;
+  let startPaper = false;
+
+  if (state.kind === "list") {
+    entries = state.entries || [];
+  } else if (state.kind === "paper") {
+    // 允许直接在答题页点“开始批量刷作业/考试”
+    startPaper = true;
+    listTab = await findExamListTab(tabId);
+    entries = [];
+  } else if (state.kind === "result") {
+    return { ok: false, error: "当前页是成绩页，请回到作业目录后再开始" };
+  } else {
+    return { ok: false, error: "当前页不是作业/考试列表或答题页" };
   }
-  const entries = state.entries || [];
+
+  const listUrl = listTab?.url || tab.url;
+  const listTabId = listTab?.id ?? tabId;
   await addLog({
     level: "info",
     tabId,
     type: "exam",
-    note: `开始批量答题：记录到 ${entries.length} 个入口，可作答 ${entries.filter((e) => e.canStart).length} 个`,
+    note: startPaper
+      ? `从当前答题页开始批量答题${listTab ? "，提交后会回到原目录标签页" : "，提交后会新建目录标签页"}`
+      : `开始批量答题：记录到 ${entries.length} 个入口，可作答 ${entries.filter((e) => e.canStart).length} 个`,
   });
   const run = {
     active: true,
-    listUrl: tab.url,
-    listTabId: tabId,
+    listUrl,
+    listTabId,
     entries,
     entriesSeen: new Set(),
     done: new Set(),
@@ -1090,7 +1154,7 @@ async function startExam(tabId) {
   };
   examRuns.set(tabId, run);
   runExam(tabId, run).catch(() => {});
-  return { ok: true, entries: entries.length };
+  return { ok: true, entries: entries.length, paper: startPaper };
 }
 
 async function finishYidun(tabId, ok, reason = "") {
