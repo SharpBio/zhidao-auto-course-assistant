@@ -523,6 +523,32 @@ async function clickExamTarget(tabId, target, extra = {}) {
   return { ok: true, text: prep.text || "" };
 }
 
+async function waitExamCaptcha(tabId) {
+  for (let i = 0; i < 80; i++) {
+    if (await isPausedTab(tabId)) return false;
+    let state = null;
+    try {
+      const scanned = await sendToTab(tabId, { type: "YIDUN_SCAN" });
+      state = scanned?.state || null;
+    } catch {
+      return false;
+    }
+    if (!state?.found) return true;
+    if (!captchaTabs.has(tabId)) {
+      await addLog({
+        level: "info",
+        tabId,
+        type: "captcha",
+        note: "答题过程中出现安全验证，暂停答题并识别",
+      }).catch(() => {});
+      await handleYidun(tabId, state).catch(() => {});
+    } else {
+      await sleep(1200);
+    }
+  }
+  return false;
+}
+
 async function answerExamPaper(tabId, run, settings) {
   const initial = await scanExam(tabId);
   if (!initial) return false;
@@ -536,6 +562,9 @@ async function answerExamPaper(tabId, run, settings) {
   let current = initial.index || 0;
 
   for (let guard = 0; guard < total + 4; guard++) {
+    if (!(await waitExamCaptcha(tabId))) {
+      throw new Error("安全验证未通过，答题暂停");
+    }
     let paper = await scanExam(tabId);
     if (!paper) throw new Error("考试页面消失");
     if (paper.kind === "list") return true;
@@ -597,6 +626,9 @@ async function answerExamPaper(tabId, run, settings) {
     let selected = new Set(
       paper.options.filter((o) => o.selected).map((o) => o.letter)
     );
+    if (!(await waitExamCaptcha(tabId))) {
+      throw new Error("答题前安全验证未通过");
+    }
     for (const letter of plan.answers) {
       if (selected.has(letter)) continue;
       const clicked = await clickExamTarget(tabId, "examOption", { letter });
@@ -647,6 +679,9 @@ async function answerExamPaper(tabId, run, settings) {
 
     const last = (paper.index || 0) >= total - 1 || !paper.next;
     if (last) {
+      if (!(await waitExamCaptcha(tabId))) {
+        throw new Error("提交前安全验证未通过");
+      }
       const submitted = await clickExamTarget(tabId, "examSubmit");
       if (!submitted.ok) throw new Error("找不到提交试卷按钮");
       await addLog({
@@ -660,6 +695,9 @@ async function answerExamPaper(tabId, run, settings) {
       let afterSubmit = null;
       for (let wait = 0; wait < 8; wait++) {
         await sleep(900);
+        if (!(await waitExamCaptcha(tabId))) {
+          throw new Error("提交确认过程中安全验证未通过");
+        }
         afterSubmit = await scanExam(tabId);
         if (afterSubmit?.kind === "result" || afterSubmit?.kind === "list") {
           break;
@@ -706,6 +744,9 @@ async function answerExamPaper(tabId, run, settings) {
     }
 
     const beforeIndex = paper.index || 0;
+    if (!(await waitExamCaptcha(tabId))) {
+      throw new Error("下一题前安全验证未通过");
+    }
     const next = await clickExamTarget(tabId, "examNext");
     if (!next.ok) throw new Error("找不到下一题按钮");
     await sleep(900);

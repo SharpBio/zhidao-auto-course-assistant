@@ -900,7 +900,9 @@
   function yidunState() {
     const modal = yidunModal();
     if (!modal) return { found: false, viewport: vp() };
-    const promptEl = modal.querySelector(".yidun-tips__text");
+    const promptEl = modal.querySelector(
+      ".yidun_tips__text, .yidun-tips__text, .yidun_tips__content, .yidun-tips__content"
+    );
     const prompt = (promptEl?.textContent || "")
       .replace(/\s+/g, " ")
       .trim()
