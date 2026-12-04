@@ -1206,7 +1206,11 @@
     if (!wraps.length) return null;
     const entries = wraps
       .map((wrap, index) => {
-        const title = textOfEl(wrap.querySelector(".examTit .name"));
+        const title =
+          textOfEl(wrap.querySelector(".examTit .name")) ||
+          textOfEl(wrap.querySelector(".examTit")) ||
+          textOfEl(wrap.querySelector(".course_ewname")) ||
+          textOfEl(wrap).slice(0, 100);
         const button = wrap.querySelector(".jobExamComBtn");
         const status = textOfEl(button);
         return {
