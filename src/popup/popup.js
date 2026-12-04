@@ -79,6 +79,11 @@ async function refresh() {
     lines.push("弹窗：当前无");
   }
   if (res.busy) lines.push("状态：<b>作答中…</b>");
+  if (res.exam?.active) {
+    lines.push(
+      `作业/考试：已记录 <b>${res.exam.total}</b> 个入口，已处理 <b>${res.exam.done}</b> 个`
+    );
+  }
   if (res.paused) lines.push(`状态：<b>已暂停</b> ${esc(res.pauseReason || "")}`);
   $("meta").innerHTML = lines.join("<br/>");
 

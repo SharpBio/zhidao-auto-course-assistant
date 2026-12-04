@@ -420,11 +420,59 @@ async function answerExamPaper(tabId, run, settings) {
   throw new Error("题目数量超过预期，停止答题");
 }
 
+async function findExamPaperTab(preferredTabId) {
+  let tabs = [];
+  try {
+    const preferred = await chrome.tabs.get(preferredTabId);
+    tabs = await chrome.tabs.query({ windowId: preferred.windowId });
+  } catch {
+    tabs = await chrome.tabs.query({});
+  }
+  // 如果入口打开了新窗口，同窗口查询不到，再补一次全量查询
+  try {
+    const all = await chrome.tabs.query({});
+    const seen = new Set(tabs.map((t) => t.id));
+    for (const t of all) if (!seen.has(t.id)) tabs.push(t);
+  } catch {
+    // ignore
+  }
+  // 当前页、当前窗口的活动页优先，其次是同窗口其他页
+  const activeIds = new Set();
+  try {
+    const active = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    for (const t of active) if (t.id != null) activeIds.add(t.id);
+  } catch {
+    // ignore
+  }
+  tabs.sort((a, b) => {
+    const score = (t) =>
+      (t.id === preferredTabId ? 4 : 0) +
+      (activeIds.has(t.id) ? 2 : 0) +
+      (t.active ? 1 : 0);
+    return score(b) - score(a);
+  });
+  for (const t of tabs) {
+    if (t.id == null || !/onlineexamh5/i.test(t.url || "")) continue;
+    try {
+      if (!(await ensureContent(t.id))) continue;
+      const state = await scanExam(t.id);
+      if (state?.kind === "paper") return t;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 async function runExam(tabId, run) {
+  let activeTabId = tabId;
   let step = 0;
   try {
     while (run.active && step++ < 80) {
-      const state = await scanExam(tabId);
+      const state = await scanExam(activeTabId);
       if (!state) {
         await sleep(1000);
         continue;
@@ -437,7 +485,7 @@ async function runExam(tabId, run) {
             run.entriesSeen.add(e.title);
             await addLog({
               level: "info",
-              tabId,
+              tabId: activeTabId,
               type: "exam",
               note: `发现答题入口：${e.title || "(无标题)"} [${e.status || "无按钮"}]`,
             });
@@ -449,7 +497,7 @@ async function runExam(tabId, run) {
         if (!nextEntry) {
           await addLog({
             level: "ok",
-            tabId,
+            tabId: activeTabId,
             type: "exam",
             note: `作业/考试处理完成：已处理 ${run.done.size} 个入口`,
           });
@@ -459,35 +507,50 @@ async function runExam(tabId, run) {
         const key = nextEntry.title || `#${nextEntry.index}`;
         await addLog({
           level: "info",
-          tabId,
+          tabId: activeTabId,
           type: "exam",
           note: `进入答题入口：${nextEntry.title || key}`,
         });
-        const clicked = await clickExamTarget(tabId, "examEntry", {
+        const clicked = await clickExamTarget(activeTabId, "examEntry", {
           index: nextEntry.index,
         });
         if (!clicked.ok) {
           run.done.add(key);
           await addLog({
             level: "warn",
-            tabId,
+            tabId: activeTabId,
             type: "exam",
             note: `入口点击失败，跳过：${nextEntry.title || key}`,
           });
           continue;
         }
-        await sleep(2600);
-        let paper = await scanExam(tabId);
-        for (let wait = 0; paper?.kind === "list" && wait < 3; wait++) {
-          await sleep(1200);
-          paper = await scanExam(tabId);
+
+        // 有的入口会在新标签页打开答题页；等待并优先找真正显示试卷的标签页。
+        let paper = null;
+        for (let wait = 0; wait < 8; wait++) {
+          await sleep(1000);
+          const current = await scanExam(activeTabId);
+          if (current?.kind === "paper") {
+            paper = current;
+            break;
+          }
+          const found = await findExamPaperTab(activeTabId);
+          if (found?.id != null) {
+            activeTabId = found.id;
+            run.tabId = activeTabId;
+            examRuns.set(activeTabId, run);
+            paper = await scanExam(activeTabId);
+            break;
+          }
+          if (current?.kind === "list" && wait < 7) continue;
         }
+
         if (paper?.kind === "paper") {
-          await answerExamPaper(tabId, run, await getSettings());
+          await answerExamPaper(activeTabId, run, await getSettings());
           run.done.add(key);
           await addLog({
             level: "ok",
-            tabId,
+            tabId: activeTabId,
             type: "exam",
             note: `已完成并提交：${nextEntry.title || key}`,
           });
@@ -495,23 +558,23 @@ async function runExam(tabId, run) {
           run.done.add(key);
           await addLog({
             level: "warn",
-            tabId,
+            tabId: activeTabId,
             type: "exam",
             note: `点击后未进入答题页，跳过：${nextEntry.title || key}`,
           });
         }
-        await chrome.tabs.update(tabId, { url: run.listUrl });
-        await sleep(2600);
+        await chrome.tabs.update(activeTabId, { url: run.listUrl });
+        await sleep(2800);
         continue;
       }
       if (state.kind === "paper") {
-        await answerExamPaper(tabId, run, await getSettings());
-        await chrome.tabs.update(tabId, { url: run.listUrl });
-        await sleep(2600);
+        await answerExamPaper(activeTabId, run, await getSettings());
+        await chrome.tabs.update(activeTabId, { url: run.listUrl });
+        await sleep(2800);
         continue;
       }
       if (state.dialogButtons?.length) {
-        await clickExamTarget(tabId, "examConfirm");
+        await clickExamTarget(activeTabId, "examConfirm");
         await sleep(800);
         continue;
       }
@@ -520,14 +583,17 @@ async function runExam(tabId, run) {
   } catch (e) {
     await addLog({
       level: "error",
-      tabId,
+      tabId: activeTabId,
       type: "exam",
       note: "作业/考试自动答题失败：" + e.message,
     }).catch(() => {});
-    await setPausedTab(tabId, true, "作业/考试自动答题失败").catch(() => {});
+    await setPausedTab(activeTabId, true, "作业/考试自动答题失败").catch(
+      () => {}
+    );
   } finally {
     run.active = false;
     examRuns.delete(tabId);
+    if (activeTabId !== tabId) examRuns.delete(activeTabId);
   }
 }
 
@@ -1191,6 +1257,7 @@ async function handleMessage(msg, sender) {
       dialog = null;
     }
 
+    const exam = tabId ? examRuns.get(tabId) : null;
     return {
       enabled: settings.enabled,
       dryRun: settings.dryRun,
@@ -1199,6 +1266,13 @@ async function handleMessage(msg, sender) {
       baseUrl: settings.llm.baseUrl,
       targetPatterns: settings.targetPatterns,
       autoNext: settings.autoNext,
+      exam: exam
+        ? {
+            active: !!exam.active,
+            total: Array.isArray(exam.entries) ? exam.entries.length : 0,
+            done: exam.done?.size || 0,
+          }
+        : null,
       isTarget: matchTarget(tab?.url, settings.targetPatterns),
       hostGranted: await hasHostPermission(tab?.url),
       paused: tabId ? await isPausedTab(tabId) : false,
