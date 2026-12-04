@@ -1138,11 +1138,23 @@
           lab.querySelector(".node_detail, .examquestions-answer")
         );
         const input = lab.querySelector('input[type="radio"], input[type="checkbox"]');
-        const target = lab.querySelector(".label") || lab;
+        const flags = [...lab.querySelectorAll(".flagChecked")];
+        const imageSelected =
+          flags.length >= 2 &&
+          (flags[0].style.display === "none" ||
+            getComputedStyle(flags[0]).display === "none") &&
+          flags[1].style.display !== "none" &&
+          getComputedStyle(flags[1]).display !== "none";
+        const classSelected =
+          !!lab.querySelector(".onChecked") || lab.classList.contains("onChecked");
+        const target =
+          lab.querySelector(".label .fl") ||
+          lab.querySelector(".label") ||
+          lab;
         return {
           letter,
           text,
-          selected: !!input?.checked,
+          selected: !!input?.checked || imageSelected || classSelected,
           rect: rectOf(target),
         };
       })
@@ -1245,7 +1257,11 @@
     for (const lab of subject.querySelectorAll(".subject_node .nodeLab")) {
       const m = textOfEl(lab.querySelector(".ABCase, .mr10")).match(/[A-Z]/i);
       if (m && m[0].toUpperCase() === letter) {
-        return lab.querySelector(".label") || lab;
+        return (
+          lab.querySelector(".label .fl") ||
+          lab.querySelector(".label") ||
+          lab
+        );
       }
     }
     return null;

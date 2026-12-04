@@ -337,7 +337,6 @@ function textFromDomNode(node, parts = []) {
 
 function cleanStemText(text) {
   return String(text || "")
-    .join(" ")
     .replace(/\s+/g, " ")
     .replace(/^\s*\d+[.、]?\s*/, "")
     .replace(/【[^】]*】/g, "")
@@ -435,6 +434,78 @@ async function getClosedShadowStem(tabId, index) {
   return "";
 }
 
+/**
+ * 极端兜底：DOM domain 没有拿到 closed shadow 文本时，
+ * Chrome 的无障碍树通常仍会包含这段可见文字。
+ */
+async function getAxStem(tabId, paper) {
+  try {
+    await attach(tabId);
+    const tree = await send(tabId, "Accessibility.getFullAXTree");
+    const texts = [];
+    for (const node of tree?.nodes || []) {
+      if (node.ignored) continue;
+      const role = node.role?.value || "";
+      const name = String(node.name?.value || "").trim();
+      if (!name || name.length > 300) continue;
+      // InlineTextBox 是 StaticText 的重复文本
+      if (role === "InlineTextBox") continue;
+      texts.push(name);
+    }
+    const seen = new Set();
+    const unique = [];
+    for (const t of texts) {
+      if (seen.has(t)) continue;
+      seen.add(t);
+      unique.push(t);
+    }
+    const optionTexts = (paper.options || [])
+      .map((o) => String(o.text || "").trim())
+      .filter(Boolean);
+    const title = String(paper.title || "").trim();
+    const isSkip = (t) => {
+      if (!t || t.length < 4) return true;
+      if (/^\d+$/.test(t)) return true;
+      if (/^\d+(\.\d+)?分$/.test(t)) return true;
+      if (/^【(?:单选|多选|判断)题】/.test(t)) return true;
+      if (
+        /^(名称|成绩类型|截止时间|题目数|总分数|说明|提示|第\s*\d+\s*部分|总题数|剩余时间|完成率|上一题|下一题|提交作业|提交试卷|暂存作业|在线学堂|Copyright)/.test(
+          t
+        )
+      )
+        return true;
+      if (
+        /答题后请|提交之后不可|选择题选项顺序|见面课|请依据|请注意|随机排列|无法申请重做|避免答题记录丢失/.test(
+          t
+        )
+      )
+        return true;
+      if (t === title) return true;
+      if (optionTexts.some((o) => o === t || (o.length > 6 && t.includes(o)))) {
+        return true;
+      }
+      if (/^[A-F][.、:：]/.test(t)) return true;
+      return false;
+    };
+    const candidates = unique.filter((t) => !isSkip(t));
+    if (!candidates.length) return "";
+    candidates.sort((a, b) => {
+      const score = (t) => {
+        let s = Math.min(t.length, 120);
+        if (/[：:？?]/.test(t)) s += 30;
+        if (/[。.]$/.test(t)) s += 5;
+        if (/世界|我国|中国|主要|属于|以下|关于|正确|错误|特点|原因|影响/.test(t))
+          s += 15;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+    return cleanStemText([candidates[0]].join(" "));
+  } catch {
+    return "";
+  }
+}
+
 async function clickExamTarget(tabId, target, extra = {}) {
   let prep;
   try {
@@ -485,6 +556,18 @@ async function answerExamPaper(tabId, run, settings) {
     }
 
     if (!paper.stem) {
+      paper.stem = await getAxStem(tabId, paper);
+      if (paper.stem) {
+        await addLog({
+          level: "info",
+          tabId,
+          type: "exam",
+          note: `已从无障碍树读取第 ${paper.number || current + 1} 题题干`,
+        });
+      }
+    }
+
+    if (!paper.stem) {
       await addLog({
         level: "warn",
         tabId,
@@ -514,6 +597,12 @@ async function answerExamPaper(tabId, run, settings) {
       if (!clicked.ok) {
         throw new Error(`点击选项 ${letter} 失败：${clicked.error || ""}`);
       }
+      await addLog({
+        level: "info",
+        tabId,
+        type: "exam",
+        note: `已点击选项 ${letter}`,
+      });
       await sleep(250);
       selected.add(letter);
     }
@@ -525,11 +614,27 @@ async function answerExamPaper(tabId, run, settings) {
       );
       if (!plan.answers.every((l) => chosen.has(l))) {
         // 再补一次，仍然失败就停下，避免在错误答案上提交
-        for (const letter of plan.answers) {
-          if (!chosen.has(letter)) {
-            await clickExamTarget(tabId, "examOption", { letter });
-            await sleep(250);
-          }
+        const missing = plan.answers.filter((l) => !chosen.has(l));
+        await addLog({
+          level: "warn",
+          tabId,
+          type: "exam",
+          note: `选项 ${missing.join("/")} 点击后未确认选中，补点一次`,
+        });
+        for (const letter of missing) {
+          await clickExamTarget(tabId, "examOption", { letter });
+          await sleep(300);
+        }
+        const finalState = await scanExam(tabId);
+        const finalChosen = new Set(
+          (finalState?.options || [])
+            .filter((o) => o.selected)
+            .map((o) => o.letter)
+        );
+        if (!plan.answers.every((l) => finalChosen.has(l))) {
+          throw new Error(
+            `选项 ${plan.answers.join("/")} 点击后仍未选中，停止避免空白提交`
+          );
         }
       }
     }
