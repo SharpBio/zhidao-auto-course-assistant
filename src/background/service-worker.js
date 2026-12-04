@@ -335,30 +335,104 @@ function textFromDomNode(node, parts = []) {
   return parts;
 }
 
+function cleanStemText(text) {
+  return String(text || "")
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .replace(/^\s*\d+[.、]?\s*/, "")
+    .replace(/【[^】]*】/g, "")
+    .replace(/[（(]\s*\d+\s*分\s*[）)]/g, "")
+    .trim()
+    .slice(0, 1500);
+}
+
 /**
  * 题干可能放在 closed shadow root 里，普通 textContent 读不到。
- * 通过 chrome.debugger 的 DOM domain + pierce 取当前题的文本。
+ * 先用 DOM.querySelectorAll + describeNode(pierce) 取；失败再遍历整棵 DOM。
  */
 async function getClosedShadowStem(tabId, index) {
+  // 新标签页答题页之前没有点过选项，debugger 还没 attach；
+  // DOM domain 必须先 attach，否则 closed shadow root 永远读不到。
   try {
-    await send(tabId, "DOM.enable");
+    await attach(tabId);
+  } catch {
+    // 如果已被别的调试器占用，继续尝试，send 会给出具体错误
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await send(tabId, "DOM.enable");
+      const doc = await send(tabId, "DOM.getDocument", {
+        depth: 0,
+        pierce: true,
+      });
+      const rootId = doc?.root?.nodeId;
+      if (!rootId) throw new Error("没有 DOM root");
+
+      const found = await send(tabId, "DOM.querySelectorAll", {
+        nodeId: rootId,
+        selector: ".examPaper_subject .subject_describe",
+      });
+      const nodeIds = found?.nodeIds || [];
+      const nodeId = nodeIds[index] ?? nodeIds[0];
+      if (nodeId) {
+        const described = await send(tabId, "DOM.describeNode", {
+          nodeId,
+          depth: -1,
+          pierce: true,
+        });
+        const text = cleanStemText(
+          textFromDomNode(described?.node).join(" ")
+        );
+        if (text) return text;
+      }
+
+      // 题干节点本身有时不是实测 shadow host，退到 subject_stem 整体文本
+      const stems = await send(tabId, "DOM.querySelectorAll", {
+        nodeId: rootId,
+        selector: ".examPaper_subject .subject_stem",
+      });
+      const stemIds = stems?.nodeIds || [];
+      const stemId = stemIds[index] ?? stemIds[0];
+      if (stemId) {
+        const described = await send(tabId, "DOM.describeNode", {
+          nodeId: stemId,
+          depth: -1,
+          pierce: true,
+        });
+        const text = cleanStemText(
+          textFromDomNode(described?.node).join(" ")
+        );
+        if (text) return text;
+      }
+    } catch {
+      // retry after DOM settles
+    }
+    await sleep(350);
+  }
+
+  // 最后再用整棵带 pierce 的 DOM 树兜底
+  try {
     const doc = await send(tabId, "DOM.getDocument", {
       depth: -1,
       pierce: true,
     });
     const subjects = findDescendantByClass(doc?.root, "examPaper_subject");
-    const subject = subjects[index];
-    if (!subject) return "";
-    const describes = findDescendantByClass(subject, "subject_describe");
-    if (!describes.length) return "";
-    return textFromDomNode(describes[0])
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 1500);
+    const subject = subjects[index] || subjects[0];
+    if (subject) {
+      const describes = findDescendantByClass(subject, "subject_describe");
+      if (describes.length) {
+        const text = cleanStemText(textFromDomNode(describes[0]).join(" "));
+        if (text) return text;
+      }
+      const stems = findDescendantByClass(subject, "subject_stem");
+      if (stems.length) {
+        return cleanStemText(textFromDomNode(stems[0]).join(" "));
+      }
+    }
   } catch {
-    return "";
+    // ignore
   }
+  return "";
 }
 
 async function clickExamTarget(tabId, target, extra = {}) {

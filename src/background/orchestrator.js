@@ -11,7 +11,7 @@ const pointers = new Map();
 const busyTabs = new Set();
 const lastHandled = new Map(); // tabId -> {sig, at, ttl}
 const warnedNoKey = new Set();
-const BUILD = "2026-12-04T18:50";
+const BUILD = "2026-12-04T19:05";
 
 class DisabledStop extends Error {
   constructor() {

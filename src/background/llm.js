@@ -371,7 +371,25 @@ function parseExamAnswers(content, state) {
     obj = JSON.parse(txt);
   } catch {
     const m = txt.match(/\{[\s\S]*\}/);
-    if (!m) throw new Error("考试答题输出无法解析：" + txt.slice(0, 120));
+    if (!m) {
+      // 有些模型会先输出“答案：A、C”再解释，解析这一段兜底
+      const ans = txt.match(
+        /(?:正确)?答案\s*(?:是|为|[:：])?\s*([A-F][A-F、,，\s]*)/i
+      );
+      if (ans) {
+        const letters = normalizeLetters(ans[1]).filter((l) =>
+          state.options.some((o) => o.letter === l)
+        );
+        if (letters.length) {
+          return {
+            answers: state.type === "multi" ? letters : [letters[0]],
+            confidence: 0.5,
+            reason: "from prose",
+          };
+        }
+      }
+      throw new Error("考试答题输出无法解析：" + txt.slice(0, 120));
+    }
     obj = JSON.parse(m[0]);
   }
   const valid = state.options.map((o) => o.letter);
@@ -417,7 +435,7 @@ export async function solveExam(state, settings) {
     {
       role: "system",
       content:
-        "你是严谨的课程作业/考试答题助手。只依据题干和选项作答，不编造。只输出 JSON，不要 Markdown。",
+        "你是严谨的课程作业/考试答题助手。只依据题干和选项作答，不编造。不要输出思考过程、解释或选项复述，只输出一个 JSON 对象，不要 Markdown。",
     },
     {
       role: "user",
@@ -427,6 +445,7 @@ export async function solveExam(state, settings) {
         `题干：${state.stem || "（题干未成功抽取，请仅根据选项和课程背景判断）"}\n` +
         `选项：\n${options}\n` +
         `返回格式：{"answers":["A"],"confidence":0.8,"reason":"..."}\n` +
+        `只输出这个 JSON；不要写分析过程，不要复述选项。\n` +
         `单选题/判断题 answers 恰好一个字母；多选题 answers 给出全部正确项。字母只能来自 ${state.options
           .map((o) => o.letter)
           .join("/")}。`,
@@ -441,7 +460,7 @@ export async function solveExam(state, settings) {
         llm,
         messages,
         attempt === 0,
-        attempt === 2 ? 900 : 600
+        1800
       );
       return parseExamAnswers(content, state);
     } catch (e) {
