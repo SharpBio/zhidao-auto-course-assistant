@@ -526,8 +526,12 @@ async function clickExamTarget(tabId, target, extra = {}) {
 async function answerExamPaper(tabId, run, settings) {
   const initial = await scanExam(tabId);
   if (!initial) return false;
-  if (initial.kind === "result") return true;
+  if (initial.kind === "result") {
+    run.lastSubmitOk = true;
+    return true;
+  }
   if (initial.kind !== "paper") return false;
+  run.lastSubmitOk = false;
   const total = initial.total || 1;
   let current = initial.index || 0;
 
@@ -663,6 +667,7 @@ async function answerExamPaper(tabId, run, settings) {
         if (afterSubmit?.dialogButtons?.length) {
           const confirmed = await clickExamTarget(tabId, "examConfirm");
           if (confirmed.ok) {
+            run.lastSubmitOk = true;
             await addLog({
               level: "info",
               tabId,
@@ -674,11 +679,20 @@ async function answerExamPaper(tabId, run, settings) {
         }
       }
       if (afterSubmit?.kind === "result") {
+        run.lastSubmitOk = true;
         await addLog({
           level: "ok",
           tabId,
           type: "exam",
           note: `提交成功，进入成绩页${afterSubmit.score ? `（${afterSubmit.score}）` : ""}`,
+        });
+      } else if (afterSubmit?.kind === "list") {
+        run.lastSubmitOk = true;
+        await addLog({
+          level: "ok",
+          tabId,
+          type: "exam",
+          note: "提交成功，已返回作业目录",
         });
       } else if (afterSubmit?.kind === "paper") {
         await addLog({
@@ -757,6 +771,65 @@ async function findExamPaperTab(preferredTabId) {
   return null;
 }
 
+async function focusListTab(listTabId, listUrl) {
+  try {
+    await chrome.tabs.update(listTabId, { url: listUrl, active: true });
+    await chrome.tabs.reload(listTabId);
+    const tab = await chrome.tabs.get(listTabId);
+    if (tab.windowId != null) {
+      await chrome.windows
+        .update(tab.windowId, { focused: true })
+        .catch(() => {});
+    }
+    return listTabId;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提交成功/成绩页后关闭当前答题标签页，回到之前打开的目录标签页。
+ * 如果入口本来就是同页跳转（没有独立目录页），先新建一个目录页再关掉当前页。
+ */
+async function closeExamTabAndReturn(examTabId, run) {
+  const listUrl = run.listUrl;
+  let listTabId = run.listTabId;
+
+  if (listTabId && listTabId !== examTabId) {
+    try {
+      await chrome.tabs.get(listTabId);
+      try {
+        await chrome.tabs.remove(examTabId);
+      } catch {
+        // 页面可能已经自己关闭
+      }
+      const focused = await focusListTab(listTabId, listUrl);
+      if (focused) return focused;
+    } catch {
+      // 目录标签页已经不在了，走新建流程
+    }
+  }
+
+  try {
+    const created = await chrome.tabs.create({ url: listUrl, active: true });
+    try {
+      await chrome.tabs.remove(examTabId);
+    } catch {
+      // ignore
+    }
+    if (created.id != null) run.listTabId = created.id;
+    return created.id ?? examTabId;
+  } catch {
+    // 最后兜底：至少把当前页导航回目录，不能丢流程
+    try {
+      await chrome.tabs.update(examTabId, { url: listUrl, active: true });
+    } catch {
+      // ignore
+    }
+    return examTabId;
+  }
+}
+
 async function runExam(tabId, run) {
   let activeTabId = tabId;
   let step = 0;
@@ -795,6 +868,7 @@ async function runExam(tabId, run) {
           break;
         }
         const key = nextEntry.title || `#${nextEntry.index}`;
+        run.lastSubmitOk = false;
         await addLog({
           level: "info",
           tabId: activeTabId,
@@ -853,12 +927,40 @@ async function runExam(tabId, run) {
             note: `点击后未进入答题页，跳过：${nextEntry.title || key}`,
           });
         }
+        if (run.lastSubmitOk) {
+          await addLog({
+            level: "info",
+            tabId: activeTabId,
+            type: "exam",
+            note: "关闭当前答题标签页，切回之前的作业目录",
+          });
+          activeTabId = await closeExamTabAndReturn(activeTabId, run);
+          run.tabId = activeTabId;
+          examRuns.set(activeTabId, run);
+          run.lastSubmitOk = false;
+          await sleep(3000);
+          continue;
+        }
         await chrome.tabs.update(activeTabId, { url: run.listUrl });
         await sleep(2800);
         continue;
       }
       if (state.kind === "paper") {
         await answerExamPaper(activeTabId, run, await getSettings());
+        if (run.lastSubmitOk) {
+          await addLog({
+            level: "info",
+            tabId: activeTabId,
+            type: "exam",
+            note: "提交成功，关闭当前答题标签页，切回作业目录",
+          });
+          activeTabId = await closeExamTabAndReturn(activeTabId, run);
+          run.tabId = activeTabId;
+          examRuns.set(activeTabId, run);
+          run.lastSubmitOk = false;
+          await sleep(3000);
+          continue;
+        }
         await chrome.tabs.update(activeTabId, { url: run.listUrl });
         await sleep(2800);
         continue;
@@ -868,10 +970,14 @@ async function runExam(tabId, run) {
           level: "info",
           tabId: activeTabId,
           type: "exam",
-          note: "已到成绩页，返回作业目录继续下一个入口",
+          note: "已到成绩页，关闭当前标签页并回作业目录",
         });
-        await chrome.tabs.update(activeTabId, { url: run.listUrl });
-        await sleep(2800);
+        run.lastSubmitOk = true;
+        activeTabId = await closeExamTabAndReturn(activeTabId, run);
+        run.tabId = activeTabId;
+        examRuns.set(activeTabId, run);
+        run.lastSubmitOk = false;
+        await sleep(3000);
         continue;
       }
       if (state.dialogButtons?.length) {
@@ -935,9 +1041,11 @@ async function startExam(tabId) {
   const run = {
     active: true,
     listUrl: tab.url,
+    listTabId: tabId,
     entries,
     entriesSeen: new Set(),
     done: new Set(),
+    lastSubmitOk: false,
   };
   examRuns.set(tabId, run);
   runExam(tabId, run).catch(() => {});
