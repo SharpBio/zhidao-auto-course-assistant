@@ -300,6 +300,67 @@ async function scanExam(tabId) {
   return res?.state || null;
 }
 
+function nodeClass(node) {
+  const attrs = node?.attributes || [];
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (attrs[i] === "class") return attrs[i + 1] || "";
+  }
+  return "";
+}
+
+function hasNodeClass(node, name) {
+  return nodeClass(node).split(/\s+/).includes(name);
+}
+
+function findDescendantByClass(node, name, out = []) {
+  if (!node) return out;
+  if (hasNodeClass(node, name)) {
+    out.push(node);
+    return out;
+  }
+  for (const child of node.children || []) {
+    findDescendantByClass(child, name, out);
+  }
+  for (const shadow of node.shadowRoots || []) {
+    findDescendantByClass(shadow, name, out);
+  }
+  return out;
+}
+
+function textFromDomNode(node, parts = []) {
+  if (!node) return parts;
+  if (node.nodeType === 3 && node.nodeValue) parts.push(node.nodeValue);
+  for (const child of node.children || []) textFromDomNode(child, parts);
+  for (const shadow of node.shadowRoots || []) textFromDomNode(shadow, parts);
+  return parts;
+}
+
+/**
+ * 题干可能放在 closed shadow root 里，普通 textContent 读不到。
+ * 通过 chrome.debugger 的 DOM domain + pierce 取当前题的文本。
+ */
+async function getClosedShadowStem(tabId, index) {
+  try {
+    await send(tabId, "DOM.enable");
+    const doc = await send(tabId, "DOM.getDocument", {
+      depth: -1,
+      pierce: true,
+    });
+    const subjects = findDescendantByClass(doc?.root, "examPaper_subject");
+    const subject = subjects[index];
+    if (!subject) return "";
+    const describes = findDescendantByClass(subject, "subject_describe");
+    if (!describes.length) return "";
+    return textFromDomNode(describes[0])
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 1500);
+  } catch {
+    return "";
+  }
+}
+
 async function clickExamTarget(tabId, target, extra = {}) {
   let prep;
   try {
@@ -335,6 +396,18 @@ async function answerExamPaper(tabId, run, settings) {
       const ok = await clickExamTarget(tabId, "examConfirm");
       if (ok.ok) await sleep(900);
       continue;
+    }
+
+    if (!paper.stem) {
+      paper.stem = await getClosedShadowStem(tabId, paper.index || 0);
+      if (paper.stem) {
+        await addLog({
+          level: "info",
+          tabId,
+          type: "exam",
+          note: `已从 closed shadow root 读取第 ${paper.number || current + 1} 题题干`,
+        });
+      }
     }
 
     if (!paper.stem) {
