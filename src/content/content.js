@@ -1105,6 +1105,25 @@
     return (el?.textContent || "").replace(/\s+/g, " ").trim();
   }
 
+  function examResultState() {
+    const score = document.querySelector(
+      ".answerCard_score, .scoreDetail, .scoreTipBox"
+    );
+    if (!score || !visibleDeep(score)) return null;
+    const title =
+      textOfEl(
+        document.querySelector(
+          ".tit_operate_box .titleLength, .examPaper_box h1, .course_name"
+        )
+      ) || document.title;
+    return {
+      kind: "result",
+      title,
+      score: textOfEl(score).slice(0, 80),
+      viewport: vp(),
+    };
+  }
+
   function examPaperState() {
     const subjects = [...document.querySelectorAll(".examPaper_subject")];
     if (!subjects.length) return null;
@@ -1243,6 +1262,8 @@
   }
 
   function examState() {
+    const result = examResultState();
+    if (result) return result;
     const paper = examPaperState();
     if (paper) return paper;
     const list = examListState();
@@ -1274,6 +1295,21 @@
       ),
     ];
     return candidates.find((b) => visibleDeep(b) && re.test(textOfEl(b))) || null;
+  }
+
+  /** 提交后的“确定”必须优先找确认框，不能又点到页面右上角“提交作业” */
+  function findExamConfirmButton() {
+    const candidates = [
+      ...document.querySelectorAll(
+        ".el-message-box__btns .el-button--primary, .el-message-box__btns button, .el-dialog__footer .el-button--primary, .dialog-wrapper .primary-btn, .el-dialog__footer button, .dialog-wrapper button"
+      ),
+    ];
+    return (
+      candidates.find(
+        (b) =>
+          visibleDeep(b) && /确定|确认|提交|是$|继续/.test(textOfEl(b))
+      ) || findExamButton(/确定|确认|提交|是$|继续/)
+    );
   }
 
   async function prepareExam(msg) {
@@ -1333,7 +1369,7 @@
     }
 
     if (target === "examConfirm") {
-      const btn = findExamButton(/确定|确认|提交|是$|继续/);
+      const btn = findExamConfirmButton();
       if (!btn) return { rect: null, viewport: vp(), found: false };
       return {
         rect: rectOf(btn),

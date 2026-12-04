@@ -525,7 +525,9 @@ async function clickExamTarget(tabId, target, extra = {}) {
 
 async function answerExamPaper(tabId, run, settings) {
   const initial = await scanExam(tabId);
-  if (!initial || initial.kind !== "paper") return false;
+  if (!initial) return false;
+  if (initial.kind === "result") return true;
+  if (initial.kind !== "paper") return false;
   const total = initial.total || 1;
   let current = initial.index || 0;
 
@@ -643,12 +645,48 @@ async function answerExamPaper(tabId, run, settings) {
     if (last) {
       const submitted = await clickExamTarget(tabId, "examSubmit");
       if (!submitted.ok) throw new Error("找不到提交试卷按钮");
-      await sleep(1800);
-      let afterSubmit = await scanExam(tabId);
-      if (afterSubmit?.dialogButtons?.length) {
-        await clickExamTarget(tabId, "examConfirm");
-        await sleep(1400);
+      await addLog({
+        level: "info",
+        tabId,
+        type: "exam",
+        note: "已点击提交作业，等待确认弹窗",
+      });
+
+      // 提交后可能是确认框，也可能直接进入成绩页；不能把顶部“提交作业”再点一次
+      let afterSubmit = null;
+      for (let wait = 0; wait < 8; wait++) {
+        await sleep(900);
         afterSubmit = await scanExam(tabId);
+        if (afterSubmit?.kind === "result" || afterSubmit?.kind === "list") {
+          break;
+        }
+        if (afterSubmit?.dialogButtons?.length) {
+          const confirmed = await clickExamTarget(tabId, "examConfirm");
+          if (confirmed.ok) {
+            await addLog({
+              level: "info",
+              tabId,
+              type: "exam",
+              note: "已点击提交确认",
+            });
+            await sleep(1200);
+          }
+        }
+      }
+      if (afterSubmit?.kind === "result") {
+        await addLog({
+          level: "ok",
+          tabId,
+          type: "exam",
+          note: `提交成功，进入成绩页${afterSubmit.score ? `（${afterSubmit.score}）` : ""}`,
+        });
+      } else if (afterSubmit?.kind === "paper") {
+        await addLog({
+          level: "warn",
+          tabId,
+          type: "exam",
+          note: "提交后仍停留在试卷页，可能未确认成功",
+        });
       }
       return true;
     }
@@ -821,6 +859,17 @@ async function runExam(tabId, run) {
       }
       if (state.kind === "paper") {
         await answerExamPaper(activeTabId, run, await getSettings());
+        await chrome.tabs.update(activeTabId, { url: run.listUrl });
+        await sleep(2800);
+        continue;
+      }
+      if (state.kind === "result") {
+        await addLog({
+          level: "info",
+          tabId: activeTabId,
+          type: "exam",
+          note: "已到成绩页，返回作业目录继续下一个入口",
+        });
         await chrome.tabs.update(activeTabId, { url: run.listUrl });
         await sleep(2800);
         continue;
